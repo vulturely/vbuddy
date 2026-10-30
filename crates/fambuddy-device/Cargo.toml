@@ -1,0 +1,45 @@
+[package]
+name = "fambuddy-device"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+description = "Portable Buddy device services and gated native platform hosts"
+
+[lints]
+workspace = true
+
+[features]
+default = []
+linux = ["fambuddy/grpc", "dep:tokio", "dep:tonic", "dep:libloading", "dep:libc", "dep:axum", "dep:webrtc", "dep:zip", "dep:ring"]
+android = ["fambuddy/device-android"]
+ios = ["fambuddy/device-ios"]
+
+[dependencies]
+fambuddy = { path = "../fambuddy", default-features = false, features = ["device-runtime"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+uuid = { version = "1", features = ["v4", "serde"] }
+chrono = { version = "0.4", default-features = false, features = ["clock", "serde"] }
+sha2 = "0.10"
+base64 = "0.22"
+url = "2"
+ipnet = "2"
+percent-encoding = "2"
+
+[target.'cfg(target_os = "linux")'.dependencies]
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "sync", "time", "signal", "process", "io-util"], optional = true }
+tonic = { version = "0.12", features = ["tls"], optional = true }
+libloading = { version = "0.8", optional = true }
+libc = { version = "0.2", optional = true }
+axum = { version = "0.7", optional = true }
+webrtc = { version = "0.14", optional = true }
+zip = { version = "2", default-features = false, features = ["deflate"], optional = true }
+# Verifies the Ed25519 signature on signed releases (the root updater).
+ring = { version = "0.17", optional = true }
+
+[dev-dependencies]
+tempfile = "3"
+
+[[bin]]
+name = "fambuddy-device"
+path = "src/main.rs"

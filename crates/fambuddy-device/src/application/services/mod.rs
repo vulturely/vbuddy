@@ -1,0 +1,12 @@
+pub mod actions;
+pub mod bridge;
+pub mod capture;
+pub mod commands;
+pub mod deployment;
+pub mod diagnostics;
+pub mod display;
+pub mod enrollment;
+pub mod reading;
+pub mod startup;
+pub mod updates;
+pub mod voice;

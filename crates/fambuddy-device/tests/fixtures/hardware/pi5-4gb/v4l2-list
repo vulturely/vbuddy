@@ -1,0 +1,9 @@
+rpi-hevc-dec (platform:rpi-hevc-dec):
+	/dev/video19
+	/dev/media1
+
+HD Pro Webcam C920 (usb-xhci-hcd.0-1):
+	/dev/video0
+	/dev/video1
+	/dev/media2
+

@@ -1,0 +1,31 @@
+[Unit]
+Description=FamBuddy physical capture indicator
+After=fambuddy-agent.service
+Requires=fambuddy-agent.service
+[Service]
+Group=fambuddy-ipc
+WorkingDirectory=/opt/fambuddy
+ExecStart=/opt/fambuddy/bin/fambuddy-device indicator
+ReadWritePaths=/sys/class/leds/ACT
+RestrictAddressFamilies=AF_UNIX
+PrivateNetwork=yes
+PrivateDevices=yes
+NoNewPrivileges=yes
+LimitCORE=0
+MemorySwapMax=0
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictSUIDSGID=yes
+RestrictRealtime=yes
+LockPersonality=yes
+CapabilityBoundingSet=
+UMask=0077
+Restart=on-failure
+RestartSec=3
+
+[Install]
+WantedBy=multi-user.target

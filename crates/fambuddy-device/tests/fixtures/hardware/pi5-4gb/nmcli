@@ -1,0 +1,4 @@
+wifi:connected
+ethernet:unavailable
+loopback:connected (externally)
+wifi-p2p:disconnected

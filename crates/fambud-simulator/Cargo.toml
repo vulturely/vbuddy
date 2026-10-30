@@ -1,0 +1,25 @@
+[package]
+name = "fambud-simulator"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+description = "Standalone FamBud display and answer device simulator"
+
+[lints]
+workspace = true
+
+[dependencies]
+chrono = { version = "0.4", features = ["clock"] }
+prost = "0.13"
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls"] }
+thiserror = "2"
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "io-std", "io-util", "signal", "time"] }
+tonic = { version = "0.12", features = ["tls", "tls-native-roots"] }
+uuid = { version = "1", features = ["v4"] }
+
+[build-dependencies]
+protoc-bin-vendored = "3"
+tonic-build = "0.12"
+
+[dev-dependencies]
+tempfile = "3"

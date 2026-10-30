@@ -1,0 +1,9 @@
+[Unit]
+Description=FamBuddy account-specific network boundary
+Before=fambuddy-hub.service
+[Service]
+Type=oneshot
+ExecStart=/usr/sbin/nft -f /etc/fambuddy/firewall.nft
+RemainAfterExit=yes
+[Install]
+WantedBy=multi-user.target

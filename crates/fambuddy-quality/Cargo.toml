@@ -1,0 +1,21 @@
+[package]
+name = "fambuddy-quality"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+description = "Native repository coding rules and per-file coverage gates"
+
+[lints]
+workspace = true
+
+[features]
+default = []
+linux = []
+
+[dependencies]
+serde_json = "1"
+proc-macro2 = { version = "1", features = ["span-locations"] }
+syn = { version = "2", features = ["full", "visit"] }
+
+[dev-dependencies]
+tempfile = "3"

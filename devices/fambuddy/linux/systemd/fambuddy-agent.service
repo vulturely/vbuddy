@@ -1,0 +1,46 @@
+[Unit]
+Description=FamBuddy local playback and capture bridge
+After=fambuddy-hub.service
+Requires=fambuddy-hub.service
+[Service]
+User=fambuddy-agent
+Group=fambuddy-ipc
+SupplementaryGroups=audio
+RuntimeDirectory=fambuddy
+RuntimeDirectoryMode=0750
+RuntimeDirectoryPreserve=yes
+WorkingDirectory=/opt/fambuddy
+Environment=LD_LIBRARY_PATH=/opt/fambuddy/lib
+ExecStart=/opt/fambuddy/bin/fambuddy-device agent --config /etc/fambuddy/agent.json
+ReadWritePaths=/run/fambuddy
+# Screen preferences (volume, a mute made at the screen) persist here.
+StateDirectory=fambuddy-agent
+StateDirectoryMode=0700
+# WebRTC uses getifaddrs()/NETLINK_ROUTE to discover local ICE interfaces.
+# No capabilities are granted; nftables still restricts outbound IP traffic.
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK
+IPAddressDeny=any
+IPAddressAllow=localhost
+BindReadOnlyPaths=/etc/fambuddy/provider-hosts:/etc/hosts
+DevicePolicy=closed
+# Sound: the installer's drop-in fambuddy-agent.service.d/audio.conf allows only the
+# configured speaker's PCM and control nodes.
+NoNewPrivileges=yes
+LimitCORE=0
+MemorySwapMax=0
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictSUIDSGID=yes
+RestrictRealtime=yes
+LockPersonality=yes
+CapabilityBoundingSet=
+UMask=0077
+Restart=on-failure
+RestartSec=3
+
+[Install]
+WantedBy=multi-user.target

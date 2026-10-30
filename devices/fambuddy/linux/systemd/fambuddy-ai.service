@@ -1,0 +1,64 @@
+[Unit]
+Description=FamBuddy on-device AI (local model, loopback only)
+# Installed and enabled only where the hardware allows on-device AI (docs/local-ai.md).
+# Only the hub asks it questions; the firewall drops other local senders.
+After=network.target fambuddy-firewall.service
+# The server has no authentication: it never runs without that firewall rule.
+Requires=fambuddy-firewall.service
+ConditionPathExists=/var/lib/fambuddy-ai/models/qwen2.5-1.5b-instruct-q4_k_m.gguf
+[Service]
+# A dedicated transient account that owns nothing and can write nowhere.
+DynamicUser=yes
+User=fambuddy-ai
+Group=fambuddy-ai
+WorkingDirectory=/
+# The installer's drop-in fambuddy-ai.service.d/server.conf picks the build for this
+# CPU; this line is the baseline build with the same arguments.
+ExecStart=/opt/fambuddy/libexec/llama-server --model /var/lib/fambuddy-ai/models/qwen2.5-1.5b-instruct-q4_k_m.gguf --host 127.0.0.1 --port 8095 --ctx-size 2048 --threads 3 --parallel 1
+# Questions are transcripts: nothing the server prints is kept.
+StandardOutput=null
+StandardError=null
+# Loopback only.
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+IPAddressDeny=any
+IPAddressAllow=localhost
+# The model is read-only; nothing else on the system is visible for writing.
+ReadOnlyPaths=/var/lib/fambuddy-ai/models
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+PrivateUsers=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+ProtectProc=invisible
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+AmbientCapabilities=
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallFilter=~@privileged
+UMask=0077
+LimitCORE=0
+# About 1 GiB in use on a Pi 5 (4 GB); never more than this, and never swap.
+MemoryHigh=1280M
+MemoryMax=1536M
+MemorySwapMax=0
+# Speech, playback and the screen come first.
+Nice=10
+CPUWeight=20
+IOWeight=20
+Restart=on-failure
+RestartSec=10
+
+[Install]
+WantedBy=multi-user.target

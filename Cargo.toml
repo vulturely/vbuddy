@@ -1,0 +1,11 @@
+[workspace]
+resolver = "2"
+members = ["crates/fambuddy", "crates/fambud-simulator", "crates/fambuddy-device", "crates/fambuddy-quality"]
+# Keep the upstream crypto and license snapshots unchanged and outside our package selection.
+exclude = ["vendor/vulture-chat-crypto", "vendor/swavan-license-protocol"]
+
+[workspace.lints.rust]
+dead_code = "deny"
+
+[workspace.lints.clippy]
+too_many_arguments = "forbid"

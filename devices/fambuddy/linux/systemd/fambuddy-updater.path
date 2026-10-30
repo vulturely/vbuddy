@@ -1,0 +1,9 @@
+[Unit]
+Description=FamBuddy agent update requests
+[Path]
+# The agent writes this when a parent's settings call for an update; the updater
+# decides what, if anything, to install.
+PathChanged=/run/fambuddy/update-request
+Unit=fambuddy-updater.service
+[Install]
+WantedBy=multi-user.target

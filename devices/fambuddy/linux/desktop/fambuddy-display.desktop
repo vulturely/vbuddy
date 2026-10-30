@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=Buddy screen
+Comment=Local voice conversation display
+Exec=/opt/fambuddy/bin/fambuddy-device display --socket /run/fambuddy/display.sock --assets /opt/fambuddy/display
+Path=/opt/fambuddy
+Terminal=false
+Icon=face-smile
+X-GNOME-Autostart-enabled=true

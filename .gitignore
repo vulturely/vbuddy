@@ -1,0 +1,11 @@
+/target/
+/models/
+**/target/
+node_modules/
+.env
+.env.*
+!.env.example
+.DS_Store
+*.credential
+*.key
+.ruff_cache/

@@ -1,0 +1,29 @@
+{
+  "name": "vbuddy",
+  "version": "0.1.0",
+  "private": true,
+  "packageManager": "pnpm@10.25.0",
+  "scripts": {
+    "build:pi": "bash scripts/build/build-raspberry-pi.sh",
+    "verify": "bash scripts/verification/verify.sh",
+    "verify:mobile": "bash devices/fambuddy/scripts/verification/verify-mobile.sh",
+    "verify:coverage": "bash scripts/verification/coverage.sh",
+    "setup:hooks": "bash scripts/setup/setup-hooks.sh",
+    "lint": "bash scripts/verification/lint.sh",
+    "display:build": "pnpm --filter @vbuddy/device-display build",
+    "display:test": "pnpm --filter @vbuddy/device-display test",
+    "display:dev": "pnpm --filter @vbuddy/device-display dev",
+    "display:check": "pnpm --filter @vbuddy/device-display check"
+  },
+  "devDependencies": {
+    "@eslint/js": "^10.0.1",
+    "eslint": "^10.13.0",
+    "eslint-plugin-svelte": "3",
+    "globals": "16",
+    "prettier": "3",
+    "prettier-plugin-svelte": "3",
+    "svelte": "5",
+    "typescript-eslint": "8.72.1",
+    "typescript": "6.0.2"
+  }
+}

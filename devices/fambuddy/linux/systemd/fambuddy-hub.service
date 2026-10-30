@@ -1,0 +1,31 @@
+[Unit]
+Description=FamBuddy encrypted local gateway
+After=network.target fambuddy-firewall.service
+Requires=fambuddy-firewall.service
+[Service]
+User=fambuddy-hub
+Group=fambuddy-hub
+EnvironmentFile=/etc/fambuddy/hub.env
+ExecStart=/opt/fambuddy/bin/fambuddy-hub serve
+ReadWritePaths=/var/lib/fambuddy/hub
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+PrivateDevices=yes
+NoNewPrivileges=yes
+LimitCORE=0
+MemorySwapMax=0
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictSUIDSGID=yes
+RestrictRealtime=yes
+LockPersonality=yes
+CapabilityBoundingSet=
+UMask=0077
+Restart=on-failure
+RestartSec=3
+
+[Install]
+WantedBy=multi-user.target

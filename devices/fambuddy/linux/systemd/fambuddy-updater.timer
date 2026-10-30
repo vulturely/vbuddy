@@ -1,0 +1,8 @@
+[Unit]
+Description=Check for signed FamBuddy releases
+[Timer]
+OnBootSec=15min
+OnUnitActiveSec=6h
+RandomizedDelaySec=30min
+[Install]
+WantedBy=timers.target

@@ -1,0 +1,43 @@
+[Unit]
+Description=FamBuddy signed release updater
+# Checks for a release signed with the built-in release key and installs it only when
+# the agent asks (a parent's "update now", or automatic updates a parent turned on)
+# and the Buddy is idle. See docs/updates.md.
+After=network-online.target fambuddy-hub.service fambuddy-agent.service
+Wants=network-online.target
+ConditionPathExists=/opt/fambuddy/bin/fambuddy-device
+[Service]
+Type=oneshot
+# Root: an update replaces the application, configuration and units. The agent can
+# only leave a request in /run/fambuddy; it never chooses a version or a source.
+ExecStart=/opt/fambuddy/bin/fambuddy-device update
+WorkingDirectory=/
+Environment=LD_LIBRARY_PATH=/opt/fambuddy/lib
+# Status for the agent (world-readable) and root-only downloads.
+RuntimeDirectory=fambuddy-updater
+RuntimeDirectoryMode=0755
+RuntimeDirectoryPreserve=yes
+StateDirectory=fambuddy-updater
+StateDirectoryMode=0700
+# Waiting for an idle Buddy is bounded at six hours; leave room for the install, and
+# for a rollback when stopped.
+TimeoutStartSec=7h
+TimeoutStopSec=10min
+ProtectSystem=strict
+ReadWritePaths=/opt /etc/fambuddy /etc/systemd/system /var/backups /run
+ProtectHome=yes
+PrivateTmp=yes
+NoNewPrivileges=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectClock=yes
+ProtectHostname=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+SystemCallArchitectures=native
+# Downloads (IP), systemd (Unix sockets) and nftables (netlink).
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK
+LimitCORE=0
+UMask=0022
