@@ -1,5 +1,6 @@
 use super::*;
 use crate::domain::asker::{AnswerSource, AskerRole, Origin};
+use crate::domain::conversation::Exchange;
 
 fn fixture() -> (Turn, Scope, DateTime<Utc>) {
     let now = Utc::now();
@@ -268,6 +269,16 @@ fn invalid_input_leaves_existing_review_unchanged() {
         now + Duration::minutes(1)
     )
     .is_err());
+    // An unrecognized voice (nil speaker) may ask; every other id must be set.
+    let mut unrecognized = scope.clone();
+    unrecognized.speaker = Uuid::nil();
+    assert!(Turn::new(
+        unrecognized,
+        "Question".into(),
+        now,
+        now + Duration::minutes(1)
+    )
+    .is_ok());
     turn.edit(&scope, "  Exact bytes?\n\tYes.  ".into(), now)
         .unwrap();
     approve(&mut turn, &scope, now);
@@ -335,7 +346,7 @@ fn parent_device_questions_keep_their_text_while_waiting_for_an_answer() {
 }
 
 #[test]
-fn the_question_is_kept_through_edits_and_answers_and_forgotten_when_finished() {
+fn the_question_is_kept_through_edits_answers_and_playback_and_forgotten_when_cancelled() {
     let (mut turn, scope, now) = fixture();
     assert_eq!(turn.question, "Why is the sky blue?");
     turn.edit(&scope, "Why is the sea blue?".into(), now)
@@ -350,8 +361,25 @@ fn the_question_is_kept_through_edits_and_answers_and_forgotten_when_finished() 
     assert_eq!(turn.question, "Why is the sea blue?");
     assert_eq!(turn.answered_by(), AnswerSource::Parent);
     approve(&mut turn, &scope, now);
-    turn.claim_playback(&scope, now).unwrap();
-    assert!(turn.question.is_empty());
+    assert_eq!(turn.approved_answer(), Some("Water absorbs red light."));
+    assert_eq!(
+        turn.exchange(),
+        Some(Exchange {
+            question: "Why is the sea blue?".into(),
+            answer: "Water absorbs red light.".into(),
+        })
+    );
+    let effect = turn.claim_playback(&scope, now).unwrap();
+    assert_eq!(effect.text, "Water absorbs red light.");
+    // Parents see what is being said; the stored turn is erased when it completes.
+    assert_eq!(turn.question, "Why is the sea blue?");
+    assert_eq!(turn.approved_answer(), Some("Water absorbs red light."));
+    assert_eq!(
+        turn.exchange(),
+        None,
+        "an exchange is kept once, before playback"
+    );
+    assert!(turn.claim_playback(&scope, now).is_err());
     let (mut cancelled, scope, now) = fixture();
     answer_pending(&mut cancelled, &scope, now);
     cancelled.cancel(&scope).unwrap();
@@ -598,4 +626,87 @@ fn the_fixed_reply_is_ready_to_speak_with_only_the_fixed_sentence() {
     assert!(reply.revise(&scope, "Shorter.", now).is_err());
     reply.claim_playback(&scope, now).unwrap();
     assert!(reply.claim_playback(&scope, now).is_err());
+}
+
+#[test]
+fn only_an_approved_answer_to_a_known_speakers_question_is_an_exchange() {
+    let (mut turn, scope, now) = fixture();
+    assert_eq!(
+        turn.exchange(),
+        None,
+        "a question under review is no exchange"
+    );
+    answer_pending(&mut turn, &scope, now);
+    assert_eq!(
+        turn.exchange(),
+        None,
+        "an answer under review is no exchange"
+    );
+    assert_eq!(turn.approved_answer(), None);
+    let (mut unknown, mut scope, now) = fixture();
+    scope.speaker = Uuid::nil();
+    unknown.scope.speaker = Uuid::nil();
+    answer_pending(&mut unknown, &scope, now);
+    approve(&mut unknown, &scope, now);
+    assert_eq!(
+        unknown.exchange(),
+        None,
+        "an unknown voice has no conversation"
+    );
+    let fixed = Turn::fixed_reply(fixture().1, Origin::default(), now).unwrap();
+    assert_eq!(fixed.exchange(), None);
+}
+
+#[test]
+fn an_announcement_is_approved_by_its_parent_and_answers_no_question() {
+    let (_, scope, now) = fixture();
+    let turn = Turn::announcement(
+        scope.clone(),
+        "Dinner is ready".into(),
+        now,
+        now + Duration::minutes(2),
+    )
+    .unwrap();
+    assert_eq!(turn.stage(), Stage::AnswerApproved);
+    assert_eq!(turn.approved_answer(), Some("Dinner is ready"));
+    assert_eq!(turn.answered_by(), AnswerSource::Parent);
+    assert_eq!(turn.origin(), &Origin::parent_app());
+    assert!(turn.question().is_empty());
+    assert_eq!(turn.exchange(), None);
+    assert!(Turn::announcement(scope, " ".into(), now, now + Duration::minutes(2)).is_err());
+}
+
+#[test]
+fn text_read_from_a_page_is_never_part_of_the_conversation() {
+    let (_, scope, now) = fixture();
+    let mut turn = Turn::read_out(
+        scope.clone(),
+        "Read this".into(),
+        "Once upon a time".into(),
+        now,
+        now + Duration::minutes(5),
+    )
+    .unwrap();
+    approve(&mut turn, &scope, now);
+    assert_eq!(turn.stage(), Stage::AnswerApproved);
+    assert_eq!(turn.exchange(), None);
+    assert!(!turn.sent_away());
+}
+
+#[test]
+fn an_answer_remembers_whether_its_question_left_the_device() {
+    let (mut turn, scope, now) = fixture();
+    answer_pending(&mut turn, &scope, now);
+    assert!(turn.sent_away(), "a provider answered it");
+    // A parent's edit keeps it: the question already went to the provider.
+    turn.edit(&scope, "Water absorbs red light.".into(), now)
+        .unwrap();
+    assert!(turn.sent_away());
+    let (mut local, scope, now) = fixture();
+    approve(&mut local, &scope, now);
+    local.claim_question(&scope, now).unwrap();
+    local
+        .receive_answer(&scope, "Light scatters.".into(), AnswerSource::Local, now)
+        .unwrap();
+    assert!(!local.sent_away());
 }

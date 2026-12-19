@@ -32,6 +32,8 @@ impl Options {
                     | "--screen"
                     | "--no-screen"
                     | "--redetect"
+                    | "--enable-listening"
+                    | "--disable-listening"
                     | "--on"
                     | "--off"
             ) {
@@ -118,6 +120,13 @@ fn run_with(
                 enroll: name == "enroll",
             }
         }
+        "listen-test" => {
+            options.only(&["--config", "--seconds"])?;
+            Command::ListenTest {
+                config: options.path("--config", "/etc/fambuddy/capture.json"),
+                seconds: options.optional("--seconds").unwrap_or("15").parse()?,
+            }
+        }
         "display" => {
             options.only(&["--socket", "--assets", "--port", "--no-browser"])?;
             Command::Display(ViewerOptions {
@@ -157,9 +166,12 @@ fn run_with(
         "install-system" if options.flag("--auto") => {
             options.only(&[
                 "--auto",
+                "--role",
                 "--screen",
                 "--no-screen",
                 "--redetect",
+                "--enable-listening",
+                "--disable-listening",
                 "--interface",
                 "--address",
                 "--repo",
@@ -176,6 +188,17 @@ fn run_with(
                 (false, true) => ScreenChoice::Off,
                 (false, false) => ScreenChoice::Auto,
             };
+            let listening = match (
+                options.flag("--enable-listening"),
+                options.flag("--disable-listening"),
+            ) {
+                (true, true) => {
+                    return Err("Choose --enable-listening or --disable-listening, not both".into())
+                }
+                (true, false) => Some(true),
+                (false, true) => Some(false),
+                (false, false) => None,
+            };
             Command::AutoInstall(AutoOptions {
                 repo: options.path("--repo", "."),
                 provision: crate::domain::deployment::ProvisionOptions {
@@ -186,10 +209,12 @@ fn run_with(
                     app_origin: options.optional("--app-origin").unwrap_or_default().into(),
                     media: media_options(&options),
                     hardware: None,
+                    role: role(&options)?,
                 },
                 networks: options.values.get("--lan").cloned().unwrap_or_default(),
                 screen,
                 redetect: options.flag("--redetect"),
+                listening,
             })
         }
         "screen" => {
@@ -201,7 +226,7 @@ fn run_with(
             }
         }
         "provision" | "install-system" => {
-            options.only(&[
+            let mut allowed = vec![
                 "--interface",
                 "--address",
                 "--repo",
@@ -211,7 +236,12 @@ fn run_with(
                 "--relay-origin",
                 "--turn-url",
                 "--camera-device",
-            ])?;
+            ];
+            // Only a full installation chooses the role.
+            if name == "install-system" {
+                allowed.push("--role");
+            }
+            options.only(&allowed)?;
             Command::Provision {
                 repo: (name == "install-system").then(|| options.path("--repo", ".")),
                 inputs: crate::domain::deployment::ProvisionOptions {
@@ -222,6 +252,7 @@ fn run_with(
                     app_origin: options.get("--app-origin")?.into(),
                     media: media_options(&options),
                     hardware: None,
+                    role: role(&options)?,
                 },
             }
         }
@@ -236,6 +267,7 @@ fn run_with(
                 "--relay-origin",
                 "--turn-url",
                 "--camera-device",
+                "--role",
             ])?;
             Command::Upgrade(crate::domain::deployment::UpgradeOptions {
                 repo: options.path("--repo", "."),
@@ -246,6 +278,7 @@ fn run_with(
                 networks: options.values.get("--lan").cloned().unwrap_or_default(),
                 media: media_options(&options),
                 hardware: None,
+                role: role(&options)?,
             })
         }
         "update" => {
@@ -341,6 +374,13 @@ fn run_with(
     }
     output.flush()?;
     Ok(())
+}
+/// `--role buddy` or `--role sibling`, when given; any other value is refused.
+fn role(options: &Options) -> Result<Option<crate::domain::deployment::Role>> {
+    options
+        .optional("--role")
+        .map(crate::domain::deployment::Role::parse)
+        .transpose()
 }
 fn media_options(options: &Options) -> crate::domain::deployment::MediaOptions {
     crate::domain::deployment::MediaOptions {

@@ -123,6 +123,20 @@ pub fn enroll(config: &Configuration) -> crate::Result<Vec<Vec<f64>>> {
         }),
     )
 }
+pub fn listen_test(config: &Configuration, seconds: u64) -> crate::Result<serde_json::Value> {
+    let _signals = Signals::install()?;
+    crate::application::services::listen_test::listen(
+        &mut LinuxCaptureHost {
+            config,
+            stop: Arc::new(AtomicBool::new(false)),
+        },
+        Box::new(|| {
+            VoskRecognizer::open_library(&config.vosk_library, &config.model, &config.speaker_model)
+        }),
+        config.speaker_similarity,
+        seconds,
+    )
+}
 #[cfg(test)]
 #[path = "../../../tests/linux/capture_service.rs"]
 mod tests;

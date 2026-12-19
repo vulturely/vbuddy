@@ -32,6 +32,27 @@ export interface WifiNetwork {
 export type JoinFailure = "pin" | "locked" | "failed";
 export type JoinResult =
   { readonly ok: true } | { readonly ok: false; readonly reason: JoinFailure };
+/** Which code a parent asked for: redeemed at home, or through the family server. */
+export type SetupKind = "lan" | "relay";
+/** Why the Buddy would not show a code, as the hub refused it. */
+export const setupRefusals = [
+  "pin",
+  "locked",
+  "clock",
+  "unavailable",
+  "payload",
+  "failed",
+] as const;
+export type SetupRefusal = (typeof setupRefusals)[number];
+export interface PairingRequest {
+  readonly action: "setup_code";
+  readonly kind: SetupKind;
+  readonly pin: string;
+}
+/** The QR to show, or the one thing a parent can do about not having one. */
+export type SetupResult =
+  | { readonly ok: true; readonly url: string; readonly expiresAt: number }
+  | { readonly ok: false; readonly reason: SetupRefusal };
 export interface Message {
   readonly id: string;
   readonly role: "user" | "buddy";

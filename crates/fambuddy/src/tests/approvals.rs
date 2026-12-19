@@ -332,6 +332,77 @@ async fn parents_label_voices_and_every_turn_records_who_asked() {
 }
 
 #[tokio::test]
+async fn an_unrecognized_voice_asks_as_a_child_and_an_unknown_one_is_refused() {
+    let f = fixture().await;
+    // Nil is how the device marks speech whose voice matched no enrolled voice clearly.
+    let unrecognized = submit_as(&f, Uuid::nil()).await;
+    let listed = parent(&f.hub, &f, ParentCommand::List { family: f.family })
+        .await
+        .unwrap();
+    let view = listed
+        .turns
+        .iter()
+        .find(|view| view.scope.turn == unrecognized)
+        .unwrap();
+    assert_eq!(
+        (
+            view.origin.name.as_str(),
+            view.origin.role,
+            view.origin.channel
+        ),
+        ("", AskerRole::Child, Some(AskChannel::Voice))
+    );
+    let made_up = f
+        .hub
+        .device(
+            &f.token,
+            DeviceCommand::Submit {
+                speaker: Uuid::new_v4(),
+                turn: Uuid::new_v4(),
+                session: Uuid::new_v4(),
+                text: "Why is the sky blue?".into(),
+            },
+        )
+        .await;
+    assert_eq!(
+        made_up.err().map(|e| e.to_string()),
+        Some(Error::Forbidden.to_string())
+    );
+}
+
+#[tokio::test]
+async fn parents_remove_a_voice_and_listening_waits_for_them() {
+    let f = fixture().await;
+    let remove = |speaker| ParentCommand::RemoveVoice {
+        device: f.device,
+        speaker,
+    };
+    let removed = parent(&f.hub, &f, remove(f.child)).await.unwrap();
+    assert!(!removed.voice_labels.iter().any(|l| l.speaker == f.child));
+    assert!(removed.voice_labels.iter().any(|l| l.speaker == f.speaker));
+    // Muted until a parent enables listening, so the device reloads its voices first.
+    assert!(removed.settings.iter().all(|settings| settings.muted));
+    let voices = f
+        .hub
+        .device(&f.token, DeviceCommand::Voices {})
+        .await
+        .unwrap()
+        .voices;
+    assert!(!voices.iter().any(|voice| voice.id == f.child));
+    assert!(voices.iter().any(|voice| voice.id == f.speaker));
+    // A voice that is gone, or was never enrolled here, is refused.
+    for speaker in [f.child, Uuid::new_v4()] {
+        assert_eq!(
+            parent(&f.hub, &f, remove(speaker))
+                .await
+                .err()
+                .map(|e| e.to_string()),
+            Some(Error::Forbidden.to_string())
+        );
+    }
+}
+
+#[tokio::test]
 async fn a_parent_s_own_question_is_recorded_as_the_parent_s_from_the_app() {
     let f = fixture().await;
     let (hub, _) = recording(&f);
@@ -356,4 +427,96 @@ async fn a_parent_s_own_question_is_recorded_as_the_parent_s_from_the_app() {
         ),
         ("", AskerRole::Parent, Some(AskChannel::App))
     );
+}
+
+#[tokio::test]
+async fn a_parent_changes_the_screen_and_sees_what_the_device_reports() {
+    use crate::domain::screen::ScreenTheme;
+    let f = fixture().await;
+    let configured = parent(
+        &f.hub,
+        &f,
+        ParentCommand::ConfigureScreen {
+            device: f.device,
+            volume: Some(35),
+            theme: ScreenTheme::Dark,
+            unmute: true,
+        },
+    )
+    .await
+    .unwrap();
+    let screen = &configured.settings[0].screen;
+    assert!(!screen.reported);
+    let waiting = screen.request.clone().unwrap();
+    assert_eq!(
+        (waiting.volume, waiting.theme, waiting.unmute),
+        (Some(35), ScreenTheme::Dark, true)
+    );
+    // The device sees the change in its own settings, applies it and reports back.
+    let polled = f
+        .hub
+        .device(&f.token, DeviceCommand::Poll {})
+        .await
+        .unwrap();
+    assert_eq!(polled.settings[0].screen.request, Some(waiting.clone()));
+    let reported = f
+        .hub
+        .device(
+            &f.token,
+            DeviceCommand::ReportScreen {
+                request: Some(waiting.id),
+                volume: 35,
+                theme: ScreenTheme::Dark,
+                muted: false,
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(reported.settings[0].screen.request, None);
+    let listed = parent(&f.hub, &f, ParentCommand::List { family: f.family })
+        .await
+        .unwrap();
+    let screen = &listed.settings[0].screen;
+    assert_eq!(
+        (
+            screen.reported,
+            screen.volume,
+            screen.theme,
+            screen.muted,
+            screen.request.clone()
+        ),
+        (true, 35, ScreenTheme::Dark, false, None)
+    );
+    // A parent asking for nothing, or a report out of range, is refused.
+    for refused in [
+        parent(
+            &f.hub,
+            &f,
+            ParentCommand::ConfigureScreen {
+                device: f.device,
+                volume: None,
+                theme: ScreenTheme::Unspecified,
+                unmute: false,
+            },
+        )
+        .await
+        .err(),
+        f.hub
+            .device(
+                &f.token,
+                DeviceCommand::ReportScreen {
+                    request: None,
+                    volume: 101,
+                    theme: ScreenTheme::Light,
+                    muted: false,
+                },
+            )
+            .await
+            .err(),
+    ] {
+        assert_eq!(
+            refused.map(|e| e.to_string()),
+            Some(Error::Invalid.to_string())
+        );
+    }
 }

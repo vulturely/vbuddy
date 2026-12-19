@@ -24,6 +24,11 @@ fn settings(device: Uuid, muted: bool) -> Settings {
         ai_mode: Default::default(),
         local_ai: false,
         wake_word: "hey buddy".into(),
+        screen: Default::default(),
+        role: Default::default(),
+        name: String::new(),
+        local_ai_status: Default::default(),
+        enrollment: None,
     }
 }
 

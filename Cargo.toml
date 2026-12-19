@@ -4,6 +4,9 @@ members = ["crates/fambuddy", "crates/fambud-simulator", "crates/fambuddy-device
 # Keep the upstream crypto and license snapshots unchanged and outside our package selection.
 exclude = ["vendor/vulture-chat-crypto", "vendor/swavan-license-protocol"]
 
+[workspace.package]
+license = "GPL-3.0-or-later"
+
 [workspace.lints.rust]
 dead_code = "deny"
 

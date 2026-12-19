@@ -21,6 +21,11 @@ impl SqlCipherTransaction<'_> {
         )?;
         self.0
             .execute("DELETE FROM talks WHERE device=?1", params![id.to_string()])?;
+        // Muting or revoking a device ends its conversations.
+        self.0.execute(
+            "DELETE FROM conversation_exchanges WHERE device=?1",
+            params![id.to_string()],
+        )?;
         Ok(())
     }
 }

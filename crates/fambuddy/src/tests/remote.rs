@@ -378,3 +378,143 @@ async fn remote_commands_preserve_exact_approval_gates_and_durable_replay_protec
     approve(&f, local).await;
     assert_eq!(f.provider.0.load(std::sync::atomic::Ordering::SeqCst), 2);
 }
+
+/// A paired parent's encrypted channel to the fixture's device, for other test modules.
+pub(super) struct Paired {
+    pub binding: Binding,
+    pub state: String,
+}
+pub(super) const ACCOUNT: &str = "paired-parent";
+pub(super) async fn pair(hub: &Hub, parent: &str, device: Uuid) -> Paired {
+    let now = chrono::Utc::now().timestamp() as u64;
+    let identity = execute_state(ACCOUNT, json!({"action":"identity"}), None, now).unwrap();
+    let peer = Peer {
+        account_id: ACCOUNT.into(),
+        device_id: identity.output["deviceId"].as_str().unwrap().into(),
+        fingerprint: identity.output["fingerprint"].as_str().unwrap().into(),
+        key_package: identity.output["keyPackages"][0].as_str().unwrap().into(),
+    };
+    let channel = Uuid::new_v4();
+    let enrollment = hub
+        .enable_remote(
+            parent,
+            RemoteSetup {
+                device,
+                channel,
+                origin: "https://vulture.example".into(),
+                credential: format!("vfr_{}", "a".repeat(64)),
+                peer: peer.clone(),
+            },
+        )
+        .await
+        .unwrap();
+    let joined = execute_state(ACCOUNT, json!({"action":"join","roomId":channel,"generation":1,"roster":[enrollment.session.own,peer],"welcome":enrollment.welcome}), identity.state.as_deref(), now).unwrap();
+    Paired {
+        binding: enrollment.session.binding,
+        state: joined.state.unwrap(),
+    }
+}
+/// One encrypted request as the relay delivers it: the paired parent and the request.
+pub(super) async fn open(
+    hub: &Hub,
+    paired: &mut Paired,
+    payload: Value,
+) -> (Uuid, relay::dispatch::RemoteRequest) {
+    let ciphertext = encrypt(ACCOUNT, &mut paired.state, &paired.binding, payload);
+    let (parent, envelope) = hub
+        .open_remote(paired.binding.channel, &ciphertext)
+        .await
+        .unwrap();
+    (parent, serde_json::from_value(envelope.payload).unwrap())
+}
+/// One encrypted request for the channel, as the parent app sends it.
+pub(super) fn seal(paired: &mut Paired, payload: Value) -> Vec<u8> {
+    encrypt(ACCOUNT, &mut paired.state, &paired.binding, payload)
+}
+
+#[tokio::test]
+async fn names_and_the_sibling_role_work_away_from_home() {
+    let mut f = fixture().await;
+    f.hub = f
+        .hub
+        .with_relay("https://vulture.example".into())
+        .unwrap()
+        .with_role(crate::domain::buddy::Role::Sibling);
+    let mut paired = pair(&f.hub, &f.parent, f.device).await;
+    let family = paired.binding.family;
+    let hub = f.hub.clone();
+    let token = f.parent.clone();
+    let mut send = async |command: ParentCommand| {
+        let (parent, request) =
+            open(&hub, &mut paired, json!({"token":token,"command":command})).await;
+        relay::dispatch::execute(&hub, parent, &paired.binding, request)
+            .await
+            .map(|(output, _)| output)
+    };
+    send(ParentCommand::Rename {
+        device: f.device,
+        name: "Study Sibling".into(),
+    })
+    .await
+    .unwrap();
+    let listed = send(ParentCommand::List { family }).await.unwrap();
+    assert_eq!(listed.settings[0].name, "Study Sibling");
+    assert_eq!(listed.settings[0].role, crate::domain::buddy::Role::Sibling);
+    // The relay's JSON names, as the parent app reads them.
+    let json = serde_json::to_value(&listed.settings[0]).unwrap();
+    assert_eq!(
+        (json["role"].as_str(), json["name"].as_str()),
+        (Some("sibling"), Some("Study Sibling"))
+    );
+    // Away from home, a Sibling still refuses what needs a microphone or speaker.
+    let refused = send(ParentCommand::Announce {
+        device: f.device,
+        text: "Dinner".into(),
+    })
+    .await;
+    assert_eq!(
+        refused.err().map(|error| error.to_string()),
+        Some(crate::domain::Error::Sibling.to_string())
+    );
+}
+
+/// Stands in for a device whose clock no time source has corrected yet.
+struct Uncorrected;
+impl crate::application::ports::clock::ClockSync for Uncorrected {
+    fn synchronized(&self) -> bool {
+        false
+    }
+}
+
+/// A setup code carries an absolute expiry, so one minted while the clock is
+/// still uncorrected reads as long expired the moment a time source fixes it,
+/// and the parent app refuses it. Refuse to mint it instead.
+#[tokio::test]
+async fn a_relay_setup_code_waits_for_a_corrected_clock() {
+    let f = fixture().await;
+    let hub = f
+        .hub
+        .clone()
+        .with_relay("https://vulture.example".into())
+        .unwrap();
+    f.hub
+        .parent(
+            &f.parent,
+            ParentCommand::Configure {
+                device: f.device,
+                wake_word: "hey buddy".into(),
+                muted: true,
+            },
+        )
+        .await
+        .unwrap();
+    let uncorrected = hub
+        .clone()
+        .with_clock_sync(std::sync::Arc::new(Uncorrected));
+    assert!(matches!(
+        uncorrected.relay_code().await,
+        Err(crate::domain::Error::ClockNotReady)
+    ));
+    // Nothing was spent on the refusal: the code mints once the clock is right.
+    assert!(hub.relay_code().await.is_ok());
+}

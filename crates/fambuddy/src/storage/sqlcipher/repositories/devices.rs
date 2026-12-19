@@ -16,7 +16,9 @@ pub(crate) fn device(db: &Connection, id: Uuid) -> Result<Device, Error> {
                     auto_update,installed_version,available_version,update_state,update_requested,
                     license,ai_mode,
                     EXISTS(SELECT 1 FROM device_providers p WHERE p.device=devices.id)
-                    OR EXISTS(SELECT 1 FROM providers p WHERE p.family=devices.family)
+                    OR EXISTS(SELECT 1 FROM providers p WHERE p.family=devices.family),
+                    screen_reported,screen_volume,screen_theme,screen_muted,screen_request,name,
+                    enrollment
              FROM devices WHERE id=?1 AND revoked=0",
             params![id.to_string()],
             |r| {
@@ -39,6 +41,21 @@ pub(crate) fn device(db: &Connection, id: Uuid) -> Result<Device, Error> {
                     license_token: r.get(11)?,
                     ai_mode: crate::domain::local_ai::AiMode::from_code(r.get(12)?),
                     provider_configured: r.get(13)?,
+                    screen: crate::domain::screen::Screen {
+                        reported: r.get(14)?,
+                        volume: r.get(15)?,
+                        theme: crate::domain::screen::ScreenTheme::from_code(r.get(16)?),
+                        muted: r.get(17)?,
+                        // An unreadable waiting change is dropped, never applied.
+                        request: r
+                            .get::<_, Option<String>>(18)?
+                            .and_then(|json| serde_json::from_str(&json).ok()),
+                    },
+                    name: r.get(19)?,
+                    // An unreadable request is dropped, never acted on.
+                    enrollment: r
+                        .get::<_, Option<String>>(20)?
+                        .and_then(|json| serde_json::from_str(&json).ok()),
                 };
                 Ok((family, device))
             },
@@ -150,6 +167,32 @@ impl DeviceRepository for SqlCipherTransaction<'_> {
         )?;
         Ok(())
     }
+    fn store_screen(
+        &self,
+        device: Uuid,
+        screen: &crate::domain::screen::Screen,
+    ) -> Result<(), Error> {
+        let request = screen
+            .request
+            .as_ref()
+            .map(serde_json::to_string)
+            .transpose()
+            .map_err(|_| Error::Storage)?;
+        self.0.execute(
+            "UPDATE devices SET screen_reported=?2,screen_volume=?3,screen_theme=?4,
+                    screen_muted=?5,screen_request=?6
+             WHERE id=?1 AND revoked=0",
+            params![
+                device.to_string(),
+                screen.reported,
+                screen.volume,
+                screen.theme.code(),
+                screen.muted,
+                request
+            ],
+        )?;
+        Ok(())
+    }
     fn store_license(&self, device: Uuid, token: Option<&str>) -> Result<(), Error> {
         self.0.execute(
             "UPDATE devices SET license=?2 WHERE id=?1 AND revoked=0",
@@ -240,6 +283,42 @@ impl DeviceRepository for SqlCipherTransaction<'_> {
             })
         })
         .collect()
+    }
+    fn store_enrollment(
+        &self,
+        device: Uuid,
+        enrollment: &crate::domain::enrollment::Enrollment,
+    ) -> Result<(), Error> {
+        self.0.execute(
+            "UPDATE devices SET enrollment=?2 WHERE id=?1 AND revoked=0",
+            params![
+                device.to_string(),
+                serde_json::to_string(enrollment).map_err(|_| Error::Invalid)?
+            ],
+        )?;
+        Ok(())
+    }
+    fn rename(&self, device: Uuid, name: &str) -> Result<(), Error> {
+        self.0.execute(
+            "UPDATE devices SET name=?2 WHERE id=?1 AND revoked=0",
+            params![device.to_string(), name],
+        )?;
+        Ok(())
+    }
+    fn remove_voice(&self, device: Uuid, speaker: Uuid) -> Result<(), Error> {
+        let count = self.0.execute(
+            "DELETE FROM speakers WHERE id=?1 AND device=?2",
+            params![speaker.to_string(), device.to_string()],
+        )?;
+        if count != 1 {
+            return Err(Error::Forbidden);
+        }
+        // A forgotten voice leaves no conversation behind.
+        self.0.execute(
+            "DELETE FROM conversation_exchanges WHERE speaker=?1 AND device=?2",
+            params![speaker.to_string(), device.to_string()],
+        )?;
+        Ok(())
     }
     fn store_voice_label(
         &self,

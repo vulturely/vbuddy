@@ -2,6 +2,8 @@
 
 FamBuddy is a device role, not a Raspberry Pi product. An Android phone, iPhone or Linux device can implement that role. The home gateway is a separate role: it owns parent authority, approval state and encrypted storage. Hardware selection must not change either approval gate.
 
+A family may also run a headless Buddy (the hub alone, with skills such as a bigger model) and let Buddies ask each other for help; see the [design proposal](buddy-mesh.md).
+
 ## Responsibilities
 
 | Layer                  | Location                                | Responsibility                                                                                                              |
@@ -40,6 +42,8 @@ Module entry files contain declarations and exports. SQL stays inside the storag
 ## gRPC contract and generated clients
 
 `crates/fambuddy/proto/vulture/fambuddy/v1/gateway.proto` is the external contract. `FamBuddyGatewayService` exposes typed `PairPhone`, `ParentCommand` and `DeviceCommand` RPCs. Command variants are protobuf `oneof` messages, review digests and PCM are bytes, and stages are enums. There is no JSON blob inside an RPC and no `/fambuddy/parent`, `/fambuddy/device` or `/fambuddy/pair-phone` JSON endpoint.
+
+The `vps_` session `PairPhone` returns is an idle window (`domain::session::LIFETIME_MS`, thirty days), not a fixed life: every authenticated parent command restarts it once a quarter of it has gone, so an app in use is never signed out, while one left unopened for a whole window lapses and cannot be revived by retrying. A lost phone therefore keeps home-network authority for up to a window, so a parent ends that one session instead of the family's: `ParentCommand::ListPhones` shows the family's live sessions, each with when it paired and when it was last used, and `ParentCommand::RevokePhone` ends one of them, taking its talk and its relay channels with it. The same pair is at the device as `fambuddy-hub list-phones` and `fambuddy-hub revoke-phone <id>`, and both are allowed over the relay, because away from home is when a phone tends to be missed. The family is always taken from the caller's own token, an endpoint grant's inert `phones` row is never offered or accepted as a session, and `revoke-phones` remains for signing out the whole family. A family holds `domain::session::MAX_SESSIONS` live sessions at once, eight, the same number of relay channels the household may hold: pairing a ninth phone pushes out the session used longest ago, which also reclaims the channel enrolled under it. Without that, a phone reinstalling the app - which the hub cannot tell from a new phone, since pairing carries no device identity - left its old session live for a whole window, and a household could reach the channel limit through sessions it had abandoned. The window is long because this session only works on the home network, where a family that is away cannot renew it. Away-from-home access is a separate `vrp_` endpoint grant, which the local gateway refuses outright and a parent revokes together with the pairing.
 
 Native clients use HTTP/2 gRPC over verified TLS. The browser uses the repository's Connect generated-client/gRPC-Web transport against the same Tonic service, with canonical service paths and the `/rpc` prefix. TLS termination remains in the server layer. Setup and controls live inside the Vulture app; the device serves APIs only and allows the explicitly provisioned Vulture HTTPS origin. The standalone local household service does not change the existing profile-based `RobotGatewayService` contract.
 
@@ -124,9 +128,71 @@ provider revision recorded in the turn's scope (never the current provider; if
 the provider was changed meanwhile the revision is refused), or, for
 `parent_device`, back to the revising parent's app, which reads it from the
 `AwaitingAnswer` review and answers with `AnswerTurn` as usual. Either way the
-new answer waits for approval again. The question is dropped from the turn once
-the answer is claimed for playback or the turn is cancelled, and is never
-logged.
+new answer waits for approval again. The question stays with the turn while its
+answer is spoken and is erased with the turn when the device completes playback
+or the turn is cancelled; it is never logged.
+
+### What parents see of each turn
+
+`TurnReview.text` is the reviewed text for `QUESTION_PENDING` and
+`ANSWER_PENDING`, the question for `AWAITING_ANSWER` (parent-device AI) and
+`NEEDS_PARENT`, and the approved answer for `ANSWER_APPROVED` and
+`PLAYBACK_CLAIMED`, kept until the device completes it. `TurnReview.question`
+is the question an answer replies to (empty while the question is itself under
+review, for the fixed reply and for an announcement). A parent's announcement
+(`Announce`, "Say it" in VFAM) is created already approved
+(`Turn::announcement`, `answered_by` `PARENT`, destination
+`Local announcement`), so parents see it as `ANSWER_APPROVED` with its text and
+then `PLAYBACK_CLAIMED`; it has nothing to approve, and a parent may stop it before it is spoken. Before this, an
+approved turn's text was empty, which VFAM showed as an empty "Answer approval"
+card.
+
+Turn text retention: an approved answer's text and its question now stay in the encrypted
+turn record while it waits to be spoken and while it is spoken, so parents can see what is
+being said. This is intended. It is bounded by the turn's expiry (at most 5 minutes) and
+erased (`body=NULL`, SQLCipher `secure_delete`) when the device completes playback, the turn
+is cancelled, or it expires and is pruned. A parent may still cancel an approved answer
+before it is spoken.
+
+### Conversation history
+
+An approved question is sent to its AI with the earlier exchanges of the same
+conversation (`domain::conversation`), so a follow-up such as "and how far is
+it?" can be answered:
+
+- A conversation is one device and one known speaker: an enrolled voice, or the
+  paired parent app for `AskBuddy`. A voice the device could not tell apart (nil
+  speaker) has no history. One child's history never reaches another child's or
+  a parent's question.
+- An exchange is the approved question (as last edited) and the approved answer,
+  recorded when the device claims that answer for playback. Rejected, cancelled,
+  expired and unanswered turns are never recorded, and an exchange is deleted if its
+  turn is cancelled while it is spoken. The fixed reply, announcements and text read
+  from a page with the camera are not exchanges.
+- History never crosses destinations. Each exchange records the destination revision
+  (provider configuration) it was approved under and whether its question was sent to
+  an AI away from the device (the provider, a parent-chosen cloud AI or a parent
+  device's AI; `Turn::sent_away`, kept when a parent edits the answer). A request is
+  sent only exchanges of its own destination revision; a request to an AI away from the
+  device gets only exchanges whose questions already went there, so a question that was
+  answered only on the device (by the on-device AI or a parent) never reaches a cloud AI
+  or a parent device's AI. The on-device AI may get both. Saving or changing the
+  provider deletes the device's exchanges.
+- At most the newest 10 exchanges from the last 30 minutes, up to 4,000
+  characters together, are sent, oldest first. An exchange that does not fit ends
+  the history. Exact calculations (`Task::Math`) are sent alone.
+- Each provider gets role-alternating messages before the question: `user` /
+  `assistant` for OpenAI, OpenAI-compatible hosts, Claude and the on-device model
+  (after its system instructions), and `user` / `model` contents for Gemini.
+- For `parent_device`, an `AWAITING_ANSWER` review carries the history in
+  `TurnReview.history` only in the view of the parent who approved it, the only one who
+  may answer; other parents see the question without it. No other review carries history.
+- Exchanges live in the encrypted `conversation_exchanges` table (secure delete).
+  They are deleted after 30 minutes, when the device is muted or revoked, when the
+  provider changes, when the voice is removed, when a parent device signs out or is
+  revoked (for that parent's own questions) and on an administrative reset. They are
+  never logged and never leave the hub except as above. The relay carries the hub's
+  JSON end to end encrypted, so the Vulture server needs no change.
 
 ### Who asked and who answered
 
@@ -230,6 +296,69 @@ is copied unchanged from swavan/vulture commit
 `c4eaf503b5b293b611fbe5536c4bc3c7d9664b18`; the hub uses only its additive
 `NotifyApproval` RPC from that update.
 
+## Buddy names and Siblings
+
+Every Buddy has a name a parent gives it (`ParentCommandRequest.rename`,
+`RenameBuddy`): trimmed, 1 to 40 characters, no control characters
+(`INVALID_ARGUMENT` otherwise), and unique among the family's Buddies on the hub
+whatever the case (`ALREADY_EXISTS`); the parent app checks across hubs. It is
+stored in `devices.name` and returned in every `DeviceSettings.name`. The name
+is display text only: it never goes into a prompt or a command, and the device's
+identity stays its id and certificate.
+
+`DeviceSettings.role` says whether the hub is a **Buddy** or a headless
+**Sibling** (docs/buddy-mesh.md). The installer sets `FAMBUDDY_ROLE=sibling` in
+`hub.env` for a Sibling; unset or `buddy` is a Buddy, and any other value stops
+the hub from starting. A Sibling has no agent, microphone, speaker, camera or
+screen, so it refuses with `FAILED_PRECONDITION` ("A Sibling has no microphone,
+speaker, camera or screen.") every parent command that needs them (listening,
+wake word and mute, camera, captions, screen and screen PIN, voices, announce,
+ask, live talk, updates and turn reviews), live media, every device command and
+the server voice. Listing, licenses, the AI mode, providers, names, revoking and
+`GenerateHomework` work as on any Buddy. A Sibling uses the same
+`fambuddy.on_device_ai` license.
+
+## Enrolling a voice from the app
+
+A parent may add a voice from the app instead of at the device
+(`ParentCommandRequest.enroll_voice`, `EnrollVoice` with the new voice's name and child or
+parent role). The hub refuses it on a Sibling and when the device already has 8 voices
+(`FAILED_PRECONDITION`), mutes listening (enrollment needs the microphone free, and the
+device reloads its voices before a parent lets it listen again) and records a one-time
+request with its own id that expires after two minutes
+(`domain::enrollment::Enrollment`). Parents and the device see it in
+`DeviceSettings.enrollment` (`VoiceEnrollment`: waiting, recording, done or failed, with
+a reason); a request past its time reads as failed. A newer request replaces the old one.
+
+The device reports `ReportEnrollment` (recording, or failed with a reason of at most 200
+characters) and then `SubmitEnrollment` with three to eight 128-value speaker vectors,
+never audio. The hub accepts the vectors only for the open request's id, while listening
+is still muted, with the same checks as enrollment at the device; it stores the voice
+with the parent's label and marks the request done with the new voice's id. Anything
+else is refused (`FAILED_PRECONDITION`), and an answered request cannot be answered again.
+
+On the device the agent keeps the latest `DeviceSettings.enrollment` and offers its id to
+the capture process in the capture settings (`"enroll"`) only while the request is open
+(waiting or recording, and not past `expires_at` by the device clock too), the hub is
+fresh and a parent's mute holds; otherwise `"enroll"` is null
+(`application/services/bridge/linux/enroll.rs`). The capture process, still the
+microphone's only owner, acts on an offered id once, while it reads muted and nothing is
+said: it sends `{"action":"enrolling","request":id}`, which the agent forwards as
+`ReportEnrollment` recording; it then records three phrases with the speaker model
+already loaded, under the same audio lease and checks as `fambuddy-device capture
+--enroll` and within 60 seconds (`application/services/enrollment.rs`), and stops at once
+when the agent stops offering the id (listening unmuted, a newer request, the hub lost).
+It sends `{"action":"enrolled","request":id,"samples":[...]}` with the vectors, or
+`{"action":"enroll_failed","request":id,"reason":"speech"|"microphone"}`; the agent
+turns the reason into a fixed sentence for parents (`ReportEnrollment` failed), never the
+capture process's own text, and forwards vectors as `SubmitEnrollment` only after checking
+the hub's shape rule (three to eight vectors of 128 finite values). The agent starts and
+answers each id once, records the step before it sends it, and never resends a lost reply;
+a step for a request that is not open, or already taken, is ignored (`"ok": false`), and
+any other field or shape is refused and the agent fails closed. Nothing is said: speech is
+blocked while muted, so the app tells the person what to say. The agent fetches the new
+voice with the roster when a parent turns listening back on.
+
 ## Live captions
 
 When a device claims an approved answer for playback, the hub keeps an
@@ -273,7 +402,7 @@ stream ends.
 
 The Linux bridge has a default-enabled boolean `voice_feedback` setting in its existing agent configuration. It uses the checksum-verified offline voice and configured local speaker for two fixed system cues: "I am paired" after the first authenticated gateway settings connection in that process, and "I am listening now" after trusted local wake recognition. Set the option to `false` to disable both; provisioning sets the default and upgrades preserve an existing preference.
 
-Pair status can play while the microphone is muted, without activating capture or granting answer authority. It is suppressed when the first connection is already busy with a live session or approved answer and is not replayed on ordinary polls or reconnects. Wake feedback requires fresh unmuted settings, a known enrolled speaker, the existing recognition confidence checks and the configured wake prefix. An ordinary same-speaker follow-up does not repeat the cue.
+Pair status can play while the microphone is muted, without activating capture or granting answer authority. It is suppressed when the first connection is already busy with a live session or approved answer and is not replayed on ordinary polls or reconnects. Wake feedback requires fresh unmuted settings, an enrolled speaker or speech whose voice matched none clearly (asked as a child), the existing recognition confidence checks and the configured wake prefix. An ordinary same-speaker follow-up does not repeat the cue.
 
 The capture service stops/reaps the microphone and resets its recognizer before requesting wake feedback, then resumes with a fresh same-speaker follow-up window. The bridge keeps watching authenticated settings while speech runs; notices serialize with other audio and stop after lost authority. This path accepts fixed cue types only, never arbitrary text, and never creates/completes an approved answer claim. Local IPC framing and capture-account authentication remain in place.
 
@@ -294,13 +423,26 @@ Answers and cues are spoken in the family Vulture server's Piper voice when it i
 
 ## Parent app pairing and the hub certificate
 
-The hub's HTTPS certificate (`/etc/fambuddy/hub/server.crt`) is signed by the device's own private authority. The Vulture parent app does not trust that authority system-wide: before pairing it shows the SHA-256 fingerprint of the certificate the hub presents, and the parent compares it with:
+The hub's HTTPS certificate (`/etc/fambuddy/hub/server.crt`) is signed by the device's own private authority. The Vulture parent app does not trust that authority system-wide: before pairing it shows the SHA-256 fingerprint of the certificate the hub presents, and the parent confirms it.
+
+The easy way to confirm it is to pair from the Buddy's screen: the QR behind "Pair a phone" carries that fingerprint (see `buddy-display.md`), so there is nothing to read out or type. The hub takes it from the same PEM the transport is configured with, so what a parent is told to pin cannot drift from what the handshake presents. Comparing it by hand still works:
 
 ```sh
 sudo openssl x509 -in /etc/fambuddy/hub/server.crt -noout -fingerprint -sha256
 ```
 
 After the parent confirms a match, the app accepts only that exact certificate for that hub. Upgrades keep the server certificate, so a confirmed pairing survives them; replacing the certificate requires pairing again.
+
+### Setup codes
+
+Two one-use codes exist, and `MintSetupCode` is the only RPC that carries one. It takes a device bearer and the screen PIN, mints inside one transaction with the checks that allowed it, and answers with the code, its expiry and the hub's certificate fingerprint. The code never travels on `GatewayOutput`, which is also a parent's response body and the `WatchParent` stream payload.
+
+| Code | Minted by | Redeemed | Lives |
+| --- | --- | --- | --- |
+| `vfp_…` | `fambuddy-admin pair-phone`, or the screen (`kind="lan"`) | `PairPhone`, on the home network | 2 minutes |
+| `vfb1.…` | `fambuddy-admin pair-relay`, or the screen (`kind="relay"`) | the family server, on or off the home network | 10 minutes |
+
+A relay code needs a license with Remote access and a clock a time source has corrected: it carries an absolute expiry across the trust boundary, judged with no tolerance, so minting one against an uncorrected clock would produce a code nobody can redeem. A home-network code's expiry never leaves the device, so the same clock cannot spoil it. A headless Sibling mints neither from a screen it does not have.
 
 ## Phone integration status
 
@@ -378,6 +520,19 @@ and account deletion. Run the latter with
 its upstream integration suite in the Vulture checkout against the local development
 PostgreSQL container. Production relay deployment and physical phone tests remain
 separate acceptance requirements.
+
+### Homework away from home
+
+A paired parent may ask the bound device for homework through the relay: an encrypted
+request with `homework` (`device`, `subject`, `topic`, optional `context` and `grade`,
+`question_count`) and, as its command, a `list` of the bound family. The hub checks the
+parent and binding as for any remote command, then writes the draft exactly like
+`GenerateHomework` on the home network (licensed, healthy model, never queued, never
+stored, spoken or shown on the device). Writing runs beside the channel loop, which
+keeps checking revocation, and its reply `{"request", "homework"}` (or `"error"`) is
+published only while the channel still serves. One draft is written at a time per
+channel; a second request is told to try again. Unknown fields are refused, and a
+homework request never runs as an ordinary command.
 
 ### Shared platform media configuration (PR swavan/vulture#124)
 

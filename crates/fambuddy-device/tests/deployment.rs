@@ -422,7 +422,8 @@ fn fixture() -> Fixture {
     for name in [
         "lib/libpiper.so",
         "lib/libvosk.so",
-        "share/espeak-ng-data/data",
+        // The phoneme table a real bundle carries; the installer looks for it by name.
+        "share/espeak-ng-data/phontab",
     ] {
         let path = root.join("repo/target/native").join(name);
         fs::create_dir_all(path.parent().unwrap()).unwrap();
@@ -490,6 +491,7 @@ fn fixture() -> Fixture {
         networks: vec!["10.0.0.0/24".into()],
         media: MediaOptions::default(),
         hardware: None,
+        role: None,
     };
     Fixture {
         _temp: temp,
@@ -628,6 +630,13 @@ fn firewall_keeps_capture_networkless_and_hub_reply_only_with_pinned_media() {
     assert!(rules.contains("meta skuid 102 ip daddr 1.1.1.1 udp dport 3478 accept"));
     assert!(rules.contains("flush table inet fambuddy"));
     assert!(!rules.contains("flush ruleset"));
+    // The gateway is admitted from loopback and the home LAN only.
+    assert!(rules.contains("iifname \"lo\" tcp dport 5443 accept"));
+    assert!(rules.contains("ip saddr 10.0.0.0/24 tcp dport 5443 accept"));
+    // Anything else is rejected, not dropped, so a client on an address this
+    // ruleset does not admit fails at once instead of stalling until it times out.
+    assert!(rules.contains("tcp dport 5443 reject with icmpx type port-unreachable"));
+    assert!(!rules.contains("tcp dport 5443 drop"));
     let mut invalid = accounts();
     invalid[1] = invalid[0];
     assert!(firewall::rules(
@@ -1273,6 +1282,7 @@ fn linux_host_bounds_subprocess_lifetime_output_and_private_input() {
             app_origin: "https://parent.example".into(),
             media: MediaOptions::default(),
             hardware: None,
+            role: None,
         };
         assert!(adapter::provision(&options).is_err());
         assert!(adapter::install_system(directory.path(), &options).is_err());
@@ -1382,6 +1392,7 @@ fn fresh_native_install_keeps_capture_off_and_second_provision_cannot_replace_id
             camera_device: None,
         },
         hardware: None,
+        role: None,
     };
     provision::install_system(&f.repository, &f.host, repo, &options).unwrap();
     assert!(f.repository.events.borrow().contains(&"tls"));
@@ -1436,6 +1447,7 @@ fn provisioning_rejects_untrusted_hostnames_network_addresses_and_unprivileged_c
         app_origin: "https://parent.example".into(),
         media: MediaOptions::default(),
         hardware: None,
+        role: None,
     };
     f.host.root.set(false);
     assert!(provision::provision(&f.repository, &f.host, &options).is_err());
@@ -1503,6 +1515,7 @@ fn provisioning_native_command_failures_never_initialize_credentials() {
             app_origin: "https://parent.example".into(),
             media: MediaOptions::default(),
             hardware: None,
+            role: None,
         };
         *f.host.fail.borrow_mut() = Some((program.into(), argument.into()));
         assert!(provision::provision(&f.repository, &f.host, &options).is_err());
@@ -1710,6 +1723,7 @@ fn identity_keeps_tokens_in_private_agent_file_not_public_identity_or_process_ar
             camera_device: None,
         },
         hardware: None,
+        role: None,
     };
     identity::initialize(&f.repository, &f.host, &options, &accounts()).unwrap();
     let writes = f.repository.writes.borrow();
@@ -1754,7 +1768,7 @@ fn an_older_release_without_native_libraries_keeps_the_installed_ones_and_its_un
     for (name, body) in [
         ("lib/libpiper.so", "installed piper"),
         ("lib/libvosk.so", "installed vosk"),
-        ("share/espeak-ng-data/data", "installed data"),
+        ("share/espeak-ng-data/phontab", "installed data"),
     ] {
         fs::create_dir_all(previous.join(name).parent().unwrap()).unwrap();
         fs::write(previous.join(name), body).unwrap();
@@ -1776,7 +1790,7 @@ fn an_older_release_without_native_libraries_keeps_the_installed_ones_and_its_un
         "installed piper"
     );
     assert_eq!(
-        fs::read_to_string(staged.join("share/espeak-ng-data/data")).unwrap(),
+        fs::read_to_string(staged.join("share/espeak-ng-data/phontab")).unwrap(),
         "installed data"
     );
     assert_eq!(
@@ -1944,6 +1958,7 @@ fn automatic_options() -> ProvisionOptions {
         app_origin: "https://parent.example".into(),
         media: MediaOptions::default(),
         hardware: None,
+        role: None,
     }
 }
 fn network_host(f: &Fixture, interfaces: serde_json::Value) {
@@ -2214,11 +2229,24 @@ fn verified_installations_need_an_authenticated_agent_and_a_parents_mute() {
 
 #[path = "deployment/auto.rs"]
 mod auto;
+#[path = "deployment/avahi.rs"]
+mod avahi;
 #[path = "support/hardware.rs"]
 mod hardware_support;
 #[cfg(all(feature = "linux", target_os = "linux"))]
 #[path = "deployment/updates.rs"]
 mod updates;
+
+#[cfg(all(feature = "linux", target_os = "linux"))]
+#[path = "deployment/linux_host.rs"]
+mod linux_host;
+// A module of this harness rather than its own test binary: a binary that
+// links the device crate but drives shell scripts contributes its own
+// uncovered instantiations to the merged coverage report, which drags every
+// file in the workspace below the per-file gate.
+#[cfg(unix)]
+#[path = "deployment/pi_installer.rs"]
+mod pi_installer;
 #[cfg(unix)]
 #[test]
 fn system_files_are_replaced_atomically_with_their_mode_and_never_through_directories() {

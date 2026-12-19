@@ -56,3 +56,17 @@ CREATE TABLE IF NOT EXISTS pending_enrollments (
  parent TEXT NOT NULL REFERENCES endpoint_grants(id) ON DELETE CASCADE,
  channel TEXT NOT NULL UNIQUE REFERENCES remote_channels(id) ON DELETE CASCADE
 );
+-- Approved exchanges of a speaker's conversation on a device (domain::conversation), with
+-- the destination revision they were approved for and whether the question went to an AI
+-- away from the device. Deleted after the conversation window, on mute, revoke or provider
+-- change, when the turn is cancelled, the voice removed or the parent device revoked.
+CREATE TABLE IF NOT EXISTS conversation_exchanges (
+ turn TEXT PRIMARY KEY,
+ device TEXT NOT NULL REFERENCES devices(id),
+ speaker TEXT NOT NULL,
+ at INTEGER NOT NULL,
+ body TEXT NOT NULL,
+ revision TEXT NOT NULL DEFAULT '',
+ away INTEGER NOT NULL DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS conversation_exchanges_speaker ON conversation_exchanges(device,speaker,at);

@@ -2,7 +2,7 @@ use super::credentials::*;
 use crate::domain::policy::Turn;
 use crate::{
     application::models::Device,
-    domain::{policy, Error},
+    domain::{conversation::Exchange, policy, Error},
 };
 use rusqlite::{params, Connection, OptionalExtension};
 use uuid::Uuid;
@@ -62,6 +62,14 @@ pub(crate) fn prune(db: &Connection) -> Result<(), Error> {
     )?;
     db.execute("DELETE FROM talks WHERE expires<=?1", params![time()])?;
     db.execute(
+        "DELETE FROM conversation_exchanges WHERE at<=?1
+         OR speaker IN (SELECT id FROM phones WHERE revoked=1 OR expires<=?2)",
+        params![
+            time() - crate::domain::conversation::WINDOW_MINUTES * 60_000,
+            time()
+        ],
+    )?;
+    db.execute(
         "DELETE FROM setup_invitations WHERE expires<=?1",
         params![time()],
     )?;
@@ -83,7 +91,7 @@ pub(crate) fn entries(db: &Connection, device: &Device) -> Result<Vec<(Uuid, Str
 use super::transaction::SqlCipherTransaction;
 use super::turns;
 use crate::application::{
-    models::{NewTurn, PlaybackClaim},
+    models::{ExchangeQuery, NewExchange, NewTurn, PlaybackClaim},
     repository::TurnRepository,
 };
 
@@ -107,6 +115,11 @@ impl TurnRepository for SqlCipherTransaction<'_> {
     fn cancel(&self, turn: Uuid) -> Result<(), Error> {
         self.0.execute(
             "UPDATE turns SET completed=1,body=NULL WHERE id=?1",
+            params![turn.to_string()],
+        )?;
+        // Stopped before or while it was spoken: it is no part of the conversation.
+        self.0.execute(
+            "DELETE FROM conversation_exchanges WHERE turn=?1",
             params![turn.to_string()],
         )?;
         Ok(())
@@ -184,5 +197,41 @@ impl TurnRepository for SqlCipherTransaction<'_> {
             return Err(Error::Invalid);
         }
         Ok(())
+    }
+    fn store_exchange(&self, record: NewExchange<'_>) -> Result<(), Error> {
+        self.0.execute(
+            "INSERT OR REPLACE INTO conversation_exchanges(turn,device,speaker,at,body,revision,away)
+             VALUES(?1,?2,?3,?4,?5,?6,?7)",
+            params![
+                record.scope.turn.to_string(),
+                record.scope.device.to_string(),
+                record.scope.speaker.to_string(),
+                record.at,
+                serde_json::to_string(record.exchange).map_err(|_| Error::Storage)?,
+                record.scope.destination_revision.to_string(),
+                record.away
+            ],
+        )?;
+        Ok(())
+    }
+    fn exchanges(&self, query: &ExchangeQuery) -> Result<Vec<Exchange>, Error> {
+        let mut statement = self.0.prepare(
+            "SELECT body FROM conversation_exchanges
+             WHERE device=?1 AND speaker=?2 AND revision=?3 AND (away=1 OR ?4=0) AND at>=?5
+             ORDER BY at DESC,turn LIMIT ?6",
+        )?;
+        let rows = statement.query_map(
+            params![
+                query.device.to_string(),
+                query.speaker.to_string(),
+                query.revision.to_string(),
+                query.away_only,
+                query.since,
+                i64::try_from(query.limit).map_err(|_| Error::Invalid)?
+            ],
+            |row| row.get::<_, String>(0),
+        )?;
+        rows.map(|row| serde_json::from_str(&row?).map_err(|_| Error::Storage))
+            .collect()
     }
 }

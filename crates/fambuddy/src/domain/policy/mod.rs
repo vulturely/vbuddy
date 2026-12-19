@@ -3,6 +3,7 @@
 //! it does not itself authorize network access or authenticate callers.
 use super::{
     asker::{AnswerSource, AskerRole, Origin},
+    conversation::{self, Exchange},
     local_ai::FIXED_REPLY,
 };
 use chrono::{DateTime, Duration, Utc};
@@ -112,6 +113,14 @@ pub struct Turn {
     origin: Origin,
     #[serde(default)]
     answered_by: AnswerSource,
+    /// The question was sent to an AI away from the device (the provider, a cloud AI or a
+    /// parent device's AI) for the destination in the scope. Kept when a parent later
+    /// edits the answer; it decides where this exchange may be sent as history.
+    #[serde(default)]
+    remote: bool,
+    /// Text read from a page with the camera: never part of a conversation's history.
+    #[serde(default)]
+    page: bool,
 }
 
 impl Turn {
@@ -122,9 +131,9 @@ impl Turn {
         expires_at: DateTime<Utc>,
     ) -> Result<Self, Error> {
         validate_text(&question)?;
+        // A nil speaker is a voice the device could not tell apart, asked as a child.
         if [
             scope.family,
-            scope.speaker,
             scope.device,
             scope.session,
             scope.turn,
@@ -146,6 +155,8 @@ impl Turn {
             question,
             origin: Origin::default(),
             answered_by: AnswerSource::Unspecified,
+            remote: false,
+            page: false,
         })
     }
 
@@ -166,6 +177,21 @@ impl Turn {
         Ok(turn)
     }
 
+    /// A parent's "Say it" from VFAM: approved by the parent who wrote it and ready to be
+    /// spoken. It answers no question, so it is never part of a conversation's history.
+    pub fn announcement(
+        scope: Scope,
+        text: String,
+        now: DateTime<Utc>,
+        expires_at: DateTime<Utc>,
+    ) -> Result<Self, Error> {
+        let mut turn = Self::new(scope, text, now, expires_at)?.with_origin(Origin::parent_app());
+        turn.question.clear();
+        turn.answered_by = AnswerSource::Parent;
+        turn.stage = Stage::AnswerApproved;
+        Ok(turn)
+    }
+
     /// "Read this" with a page held up to the camera: the request is the question and
     /// the text the device read is the answer, written on the device (`Local`). It waits
     /// for a parent's approval like any answer.
@@ -180,6 +206,7 @@ impl Turn {
         let mut turn = Self::new(scope, request, now, expires_at)?;
         turn.text = page;
         turn.answered_by = AnswerSource::Local;
+        turn.page = true;
         turn.stage = Stage::AnswerPending;
         Ok(turn)
     }
@@ -198,10 +225,37 @@ impl Turn {
         self.answered_by
     }
 
-    /// The question as asked or last edited; empty once it is answered and spoken, or
-    /// cancelled, and for turns stored before questions were kept.
+    /// The question as asked or last edited; empty once cancelled, for a fixed reply or an
+    /// announcement, and for turns stored before questions were kept.
     pub fn question(&self) -> &str {
         &self.question
+    }
+
+    /// The answer a parent approved, while it waits to be spoken or is being spoken.
+    pub fn approved_answer(&self) -> Option<&str> {
+        (matches!(self.stage, Stage::AnswerApproved | Stage::PlaybackClaimed)
+            && !self.text.is_empty())
+        .then_some(self.text.as_str())
+    }
+
+    /// Whether the question was sent to an AI away from the device for its destination.
+    pub fn sent_away(&self) -> bool {
+        self.remote
+    }
+
+    /// This approved question and answer as an exchange of its speaker's conversation,
+    /// once the answer is approved to be spoken. A fixed reply, an announcement, text read
+    /// from a page and a voice the device could not tell apart have none.
+    pub fn exchange(&self) -> Option<Exchange> {
+        conversation::speaker(self.scope.speaker)?;
+        (self.stage == Stage::AnswerApproved
+            && !self.page
+            && !self.question.trim().is_empty()
+            && !self.text.trim().is_empty())
+        .then(|| Exchange {
+            question: self.question.clone(),
+            answer: self.text.clone(),
+        })
     }
 
     /// What a parent must approve now, if anything.
@@ -388,6 +442,7 @@ impl Turn {
         self.revision = self.revision.checked_add(1).ok_or(Error::Invalid)?;
         self.text = answer;
         self.answered_by = source;
+        self.remote |= source.is_away();
         self.stage = Stage::AnswerPending;
         Ok(())
     }
@@ -419,11 +474,20 @@ impl Turn {
         Ok(())
     }
 
-    /// This claims playback; it does not assert that a device played the answer.
+    /// This claims playback; it does not assert that a device played the answer. The
+    /// answer and its question stay while it is spoken, so parents see what is being said;
+    /// the stored turn is erased when the device completes it.
     pub fn claim_playback(&mut self, scope: &Scope, now: DateTime<Utc>) -> Result<Effect, Error> {
-        let effect = self.claim(scope, now, Stage::AnswerApproved, Stage::PlaybackClaimed)?;
-        self.question.clear();
-        Ok(effect)
+        self.check(scope, now)?;
+        if self.stage != Stage::AnswerApproved {
+            return Err(Error::InvalidTransition);
+        }
+        self.stage = Stage::PlaybackClaimed;
+        Ok(Effect {
+            scope: self.scope.clone(),
+            text: self.text.clone(),
+            expires_at: self.expires_at,
+        })
     }
 
     fn claim(
@@ -438,6 +502,7 @@ impl Turn {
             return Err(Error::InvalidTransition);
         }
         self.stage = to;
+        // The question is kept in `question`; the request text leaves with the claim.
         Ok(Effect {
             scope: self.scope.clone(),
             text: std::mem::take(&mut self.text),

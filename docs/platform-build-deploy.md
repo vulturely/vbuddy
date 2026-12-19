@@ -12,25 +12,27 @@ The Pi archive targets `aarch64-unknown-linux-gnu`, ARMv8, and glibc 2.36 or new
 
 ## Install on any Raspberry Pi
 
-One command installs FamBuddy, or upgrades the FamBuddy already on the Pi. Run it on the Pi (over SSH or at its keyboard) with your parent app's HTTPS address:
+One command installs FamBuddy, or upgrades the FamBuddy already on the Pi. Run it on the Pi (over SSH or at its keyboard):
 
 ```sh
-curl -fsSL https://github.com/swavan/vbuddy/releases/latest/download/fambuddy-pi.sh \
+curl -fsSL https://github.com/vulturely/vbuddy/releases/latest/download/fambuddy-pi.sh | sudo bash
+```
+
+A new install pairs with Swavan's parent app at `https://vulture.swavan.com`; the installer says so as it goes. To use your own parent app instead, name it:
+
+```sh
+curl -fsSL https://github.com/vulturely/vbuddy/releases/latest/download/fambuddy-pi.sh \
   | sudo bash -s -- --app-origin "<PARENT_APP_ORIGIN>"
 ```
 
-To upgrade, mute Buddy in the parent app, stop capture/indicator services if you enabled them, and run the same command; `--app-origin` may be left out (the installed one is kept):
-
-```sh
-curl -fsSL https://github.com/swavan/vbuddy/releases/latest/download/fambuddy-pi.sh | sudo bash
-```
+To upgrade, run the same command without any option (no need to mute Buddy or stop capture: the upgrade stops capture and the indicator itself and starts them again afterwards). An upgrade keeps the parent app, trusted networks and every other installed setting; the default never replaces one.
 
 `fambuddy-pi.sh` (`scripts/install/fambuddy-pi.sh`, published with every release and listed in its signed `SHA256SUMS`) only checks that the Pi can run FamBuddy, downloads and verifies the release, installs the system packages (`bootstrap-system.sh`) and hands over to the Rust installer, `fambuddy-device install-system --auto`. Rust decides the rest:
 
-- **Install or upgrade.** An existing identity in `/etc/fambuddy` means upgrade (the reviewed upgrade: parent mute required, backup, swap, verify, roll back on failure); otherwise a fresh, muted installation.
+- **Install or upgrade.** An existing identity in `/etc/fambuddy` means upgrade (the reviewed upgrade: capture and the indicator stopped for the swap, backup, swap, verify, roll back on failure, then capture restored); otherwise a fresh, muted installation.
 - **Hardware.** It reads the board model (`/proc/device-tree/model`), memory (the board revision code in `/proc/cpuinfo`, else `/proc/meminfo`), sound cards (`aplay -l`, `arecord -l`), cameras (`v4l2-ctl`, and `rpicam-hello --list-cameras` for ribbon cameras), connected displays (`/sys/class/drm/*/status`) and whether NetworkManager runs and manages Wi-Fi, then chooses:
   - **speaker**: an I2S amplifier/DAC (HAT, MAX98357A, HiFiBerry, ...), else USB audio, else HDMI audio when a screen is connected, else the headphone jack. The ALSA name uses the card id (`plughw:CARD=MAX98357A,DEV=0`), so it survives card renumbering;
-  - **microphone**: the first capture card (USB microphone or array, voice HAT). It goes into `/etc/fambuddy/capture.json` with the camera; capture itself stays off until a parent enables it ([runbook](fambuddy-pi-security.md));
+  - **microphone**: the first capture card (USB microphone or array, voice HAT). It goes into `/etc/fambuddy/capture.json` with the camera; capture itself stays off until the administrator runs the installer with `--enable-listening` ([runbook](fambuddy-pi-security.md));
   - **camera**: the first USB (UVC) webcam node that can capture video. A ribbon (libcamera) camera is reported but stays off: the Buddy camera reads `/dev/videoN` with FFmpeg. No camera, no camera features;
   - **screen**: the kiosk from [Buddy screen](buddy-display.md) (cage, the `buddyscreen` login on tty1) only when a display is connected **and** the Pi has at least 1 GB RAM; 512 MB boards stay voice-only so speech recognition keeps its memory;
   - **Wi-Fi from the screen**: the agent's NetworkManager rule only when the screen is on and NetworkManager manages a Wi-Fi device;
@@ -38,7 +40,7 @@ curl -fsSL https://github.com/swavan/vbuddy/releases/latest/download/fambuddy-pi
   - **sound device rules**: the unit files allow no sound device; drop-ins (`fambuddy-agent.service.d/audio.conf`, `fambuddy-capture.service.d/audio.conf`) allow only the chosen speaker card's playback PCM and the microphone card's capture PCM, each with that card's control node. Every install and upgrade (the signed updater too) rewrites them from the configured devices and the current `aplay -l` / `arecord -l` card numbers; `default` or a card no longer present means the lowest-numbered card, as ALSA's default does;
 - **Summary.** It prints the model, memory, and what is on or off and why.
 
-On upgrade every installed setting in `agent.json` and `capture.json` is kept; only missing ones are added. The hardware the settings were chosen for is recorded in `agent.json` (`"hardware"`); when it differs, the summary says so and suggests `--redetect`. The installed voice model is reused when it verifies.
+On upgrade every installed setting in `agent.json` and `capture.json` is kept; only missing ones are added. When the screen is on, the upgrade restarts its login so the screen runs the new viewer and screen app. The hardware the settings were chosen for is recorded in `agent.json` (`"hardware"`); when it differs, the summary says so and suggests `--redetect`. The installed voice model is reused when it verifies.
 
 ### Support matrix
 
@@ -59,23 +61,49 @@ Recorded hardware from a Pi 5 (4 GB, MAX98357A amplifier, C920 webcam, HDMI), a 
 
 | Option | Meaning |
 | --- | --- |
-| `--app-origin URL` | Your parent app's HTTPS origin. Needed for a new install; on upgrade it replaces the installed one. |
+| `--app-origin URL` | Your parent app's HTTPS origin. A new install without one pairs with Swavan's app at `https://vulture.swavan.com`; on upgrade it replaces the installed one, and leaving it out keeps that. |
 | `--version vX.Y.Z` | Install that release instead of the latest. |
 | `--local DIR` | Install a local build: `DIR` holds `vbuddy-raspberry-pi-aarch64.tar.gz` and `SHA256SUMS` (the output of `build-raspberry-pi.sh`). |
 | `--screen` / `--no-screen` | Turn the screen on or off instead of detecting it (also on upgrade). `--screen` overrides the 1 GB rule. |
 | `--redetect` | On upgrade, choose speaker, microphone, camera, screen and on-device AI again from the hardware. |
+| `--enable-listening` | Turn on the microphone service (`fambuddy-capture`, which hears the wake word and questions and owns the camera) and its light (`fambuddy-indicator`), now and at boot. Needs a configured microphone. Buddy still listens only while a parent has listening on in the app. |
+| `--disable-listening` | Turn both off, now and at boot. |
+| `--role sibling` | Install a [Sibling](#install-a-sibling) (a headless Buddy: the hub and on-device AI only) instead of a Buddy. `--role buddy` is the default; any other value is refused. On upgrade the installed role is kept, and a different `--role` is refused. |
 | `--interface NAME` | The network to use when several are connected (new installs). Advanced: `--address`, `--lan`, `--hostname`, `--relay-origin`, `--turn-url`, `--camera-device`. |
 
 Exit codes: `2` wrong usage, `3` this Pi or OS cannot run FamBuddy (with the reason), `4` OS older than Bookworm, `5` not run as root, `6` missing tools or less than 2 GB free in the staging directory or `/opt`, `7` download or verification failed; others come from the Rust installer, whose message says what to do.
 
 Downloads are checked against `SHA256SUMS`. Once the release key is configured (see [Signed updates](updates.md)), the script also verifies `SHA256SUMS.sig` for the exact tag with that key and refuses an unsigned release; until then it says it checked SHA-256 only.
 
+A release that carries an incomplete native speech bundle is refused with exit code `7` before any package is installed or model downloaded, naming the missing file; `install-system --auto` checks the same thing before it downloads anything, so a bad download costs no apt work and no downtime. A release carrying no bundle at all is an older one: an upgrade may keep the installed libraries, while a fresh install insists on them.
+
+### What Raspberry Pi OS owns
+
+FamBuddy installs into `/opt/fambuddy`, `/etc/fambuddy` and `/var/lib/fambuddy` and owns only its own services. The kernel, the Pi firmware (`raspi-firmware`, `rpi-eeprom`) and `/boot/firmware/config.txt` stay the administrator's: no install, upgrade or signed update replaces them, and none reboots the Pi. Keeping Raspberry Pi OS patched is the administrator's job, as is any device configuration an attached HAT needs there (I2S audio overlays, `camera_auto_detect`, display settings). The installer reads that hardware and configures FamBuddy for it, and never enables capture: the microphone service goes on only with `--enable-listening`, and only while a parent allows listening in the app. Supported boards are in the [support matrix](#support-matrix); the kiosk runtime (cage, Chromium and the Mesa/DRM drivers Pi OS provides) is installed with the screen, not by `bootstrap-system.sh`, so a Sibling and a voice-only Buddy never carry a browser.
+
+### Install a Sibling
+
+A **Sibling** is a headless Buddy: the same hub (`fambuddy-hub`) and the on-device AI model server only, for a stronger Pi (4 GB or more) that helps the family's Buddies. It has no microphone, speaker, camera or screen. It uses the same `fambuddy.on_device_ai` license as a Buddy's on-device AI. The design is in `docs/buddy-mesh.md` (phase 1). Install it with the same one command and `--role sibling` (the script passes the option to the Rust installer):
+
+```sh
+curl -fsSL https://github.com/vulturely/vbuddy/releases/latest/download/fambuddy-pi.sh \
+  | sudo bash -s -- --app-origin "<PARENT_APP_ORIGIN>" --role sibling
+```
+
+From an unpacked release directory (after its `bootstrap-system.sh`), `sudo target/release/fambuddy-device install-system --repo . --role sibling --app-origin <PARENT_APP_ORIGIN>` installs a Sibling the manual way, with the same checks.
+
+- **Needs on-device AI.** The installer refuses before it installs anything unless the hardware allows on-device AI ("A Sibling needs on-device AI: a 64-bit device with at least 4 GB of memory; this one has 2 GB."), the release carries the llama.cpp server, and the pinned model downloads and verifies.
+- **What it installs.** `fambuddy-firewall.service`, `fambuddy-hub.service` (with its provider-hosts drop-in) and `fambuddy-ai.service` with its drop-ins, all enabled at boot. `/etc/fambuddy/hub.env` gets `FAMBUDDY_ROLE=sibling`; the hub reads it and refuses voice, screen and camera commands. A Buddy's `hub.env` has no `FAMBUDDY_ROLE` line, which the hub reads as `buddy`.
+- **What it does not install.** No `fambuddy-agent`, `fambuddy-capture` or `fambuddy-indicator` service, no screen (kiosk login, cage, Chromium, Wi-Fi rule), no sound or camera drop-ins, no `capture.json`, no offline text reader, no speech recognition models and no signed updater. (The Piper voice model is still staged with the application, because the release layout and its checks are shared; nothing uses it.) `--screen` and `--enable-listening` are refused.
+- **Network and sandbox.** The firewall rules are the same as a Buddy's; nothing new is opened. The hub and AI service units are unchanged.
+- **Upgrades.** The signed updater is driven by the agent, which a Sibling does not have, so in phase 1 a Sibling is upgraded by running the installer again (with or without `--role sibling`). The upgrade reads the role from `hub.env` and keeps it: it stops and restarts only the hub, checks the hub's TLS, app origin and network isolation (there is no agent to authenticate or mute), and installs no agent, capture, screen, sound or updater units; `fambuddy-device verify-installed` likewise needs no mute. Changing the role needs a fresh install: `--role buddy` on a Sibling, or `--role sibling` on a Buddy, is refused.
+
 ### Redetect hardware
 
 After changing the speaker, microphone, camera or screen, or moving the card to another Pi, mute Buddy and run:
 
 ```sh
-curl -fsSL https://github.com/swavan/vbuddy/releases/latest/download/fambuddy-pi.sh | sudo bash -s -- --redetect
+curl -fsSL https://github.com/vulturely/vbuddy/releases/latest/download/fambuddy-pi.sh | sudo bash -s -- --redetect
 ```
 
 To only turn the screen on or off on an installed Buddy, without upgrading: `sudo /opt/fambuddy/bin/fambuddy-device screen --on` (or `--off`).
@@ -134,7 +162,9 @@ The builder uses pinned official Rust 1.98.1/Node/Debian images and `Cargo.lock`
 
 If the Docker host's default bridge network is broken (builds fail with `adding interface ... to bridge docker0 failed`), set `VBUDDY_BUILD_NETWORK=host` to build with host networking.
 
-The archive contains `target/release/fambuddy-hub`, `target/release/fambuddy-device`, the on-device AI server builds (`target/native/libexec/llama-server` and `llama-server-dotprod`, llama.cpp `v0.8.0` from its checksum-verified source, with its license), built screen assets, deployment scripts/units, documentation, dependency lockfile, `BUILD-INFO.txt`, `BUILD-TOOLCHAIN.txt` and an internal `SHA256SUMS`. It also carries the reviewed native speech bundle in `target/native` (`lib/libpiper.so`, `lib/libvosk.so`, ONNX Runtime, `share/espeak-ng-data` and license notices), so a Pi needs no separate native step. Build information records source revision and whether the source tree was dirty. Models and credentials are not included; the installer downloads the checksum-pinned models.
+`.dockerignore` sends the build only the paths the image copies, so a new file at the repository root stays invisible to it until someone allowlists it. `bash scripts/build/check-build-context.sh` (or `pnpm check:context`) exports that context in a couple of seconds and names anything the Dockerfile copies that the context or the repository lacks. CI runs it in the fast job, so such a gap fails there instead of in the ARM64 build half an hour later.
+
+The archive contains `target/release/fambuddy-hub`, `target/release/fambuddy-device`, the on-device AI server builds (`target/native/libexec/llama-server` and `llama-server-dotprod`, llama.cpp `v0.8.0` from its checksum-verified source, with its license), built screen assets, deployment scripts/units, documentation, dependency lockfile, `BUILD-INFO.txt`, `BUILD-TOOLCHAIN.txt` and an internal `SHA256SUMS`. It also carries the reviewed native speech bundle in `target/native` (`lib/libpiper.so`, `lib/libvosk.so`, ONNX Runtime, `share/espeak-ng-data`, and in `share/licenses` the Piper, Vosk, espeak-ng and ONNX Runtime notices beside `speech-SOURCES.md`, which records the exact upstream revision each of those binaries was built from), so a Pi needs no separate native step. Build information records source revision and whether the source tree was dirty. Models and credentials are not included; the installer downloads the checksum-pinned models.
 
 ## Native speech bundle
 
@@ -146,7 +176,11 @@ target/native/
   lib/libpiper.so
   lib/<required ARM64 shared libraries>
   share/espeak-ng-data/<phonemizer data>
+  share/licenses/<piper, vosk, espeak-ng and ONNX Runtime notices>
+  share/licenses/speech-SOURCES.md
 ```
+
+espeak-ng is linked into `libpiper.so` and ONNX Runtime ships beside it, so a release redistributes both under their own terms. The `native` stage copies their notices into `share/licenses` and writes `speech-SOURCES.md` from the build itself: the Piper, espeak-ng, ONNX Runtime and Vosk revisions it actually used, which is where a request for the corresponding source of a GPL component is answered from. Nothing there is hand-maintained, so the record cannot drift from the binaries.
 
 Use the ABI expected by this repository's Rust adapters; an arbitrary Piper executable or interpreter wheel is not a replacement for `libpiper.so`. See [native prerequisites and security](fambuddy-pi-security.md). The installer stages this tree with the binaries and checks required assets before provisioning or downtime; the signed updater uses the bundle inside each release (an older release without one reuses the installed libraries).
 
@@ -184,6 +218,14 @@ cp vosk-linux-aarch64-0.3.45/libvosk.so native/lib/
 mkdir -p native/share/licenses
 cp piper-source/COPYING native/share/licenses/piper-COPYING
 curl -fL https://raw.githubusercontent.com/alphacep/vosk-api/v0.3.45/COPYING -o native/share/licenses/vosk-COPYING
+# espeak-ng is linked into libpiper.so and ONNX Runtime ships beside it: keep both
+# notices with anything you redistribute, as the Docker build does.
+for notice in COPYING COPYING.APACHE COPYING.BSD2 COPYING.UCD; do
+  cp "piper-build/espeak_ng/src/espeak_ng_external/$notice" "native/share/licenses/espeak-ng-$notice"
+done
+onnx=$(echo piper-source/libpiper/lib/onnxruntime-linux-aarch64-*)
+cp "$onnx/LICENSE" native/share/licenses/onnxruntime-LICENSE
+cp "$onnx/ThirdPartyNotices.txt" native/share/licenses/onnxruntime-ThirdPartyNotices.txt
 LD_LIBRARY_PATH="$PWD/native/lib" ldd native/lib/libpiper.so native/lib/libvosk.so
 # From your source checkout on the Pi:
 mkdir -p <SOURCE_CHECKOUT>/target/native
@@ -196,13 +238,13 @@ The Piper build downloads/builds its pinned phonemizer and downloads ONNX Runtim
 
 Use the one command in [Install on any Raspberry Pi](#install-on-any-raspberry-pi). The installer selects an active private Ethernet/Wi-Fi LAN using the local routing table and interface addresses, then uses the Pi’s actual hostname with `.local`; no IP address or subnet is required. If several LANs qualify, it prompts through `/dev/tty`, including when invoked through curl. For unattended installs, select a network using `--interface eth0` (use your interface name). If no usable LAN exists, installation stops with an actionable error. Advanced `--address`, `--lan` and `--hostname` overrides remain available. Ensure mDNS resolves the device hostname; a DHCP reservation is useful when clients connect by numeric IP because upgrades preserve existing TLS identity.
 
-Add `--version v0.2.0` to choose a specific release; the script itself is also published per release (`https://github.com/swavan/vbuddy/releases/download/v0.2.0/fambuddy-pi.sh`). Download and inspect the script before executing it if you need to review the installer locally. Unattended updates after installation are signed; see [Signed updates](updates.md).
+Add `--version v0.2.0` to choose a specific release; the script itself is also published per release (`https://github.com/vulturely/vbuddy/releases/download/v0.2.0/fambuddy-pi.sh`). Download and inspect the script before executing it if you need to review the installer locally. Unattended updates after installation are signed; see [Signed updates](updates.md).
 
 The bootstrap requires Bash, curl, tar, coreutils and a root session on 64-bit glibc Linux. It downloads the release archive and checksums, verifies the archive and its contents, runs the reviewed native prerequisite script and runs the Rust installer, which downloads the pinned voice/ASR models (an upgrade reuses the installed voice) and owns identity, private files, firewall, units, hardware settings and configuration. Downloads need Internet access and enough space for the archive, models and staged installation.
 
 The earlier entry point still works and now runs `fambuddy-pi.sh`: `install-raspberry-pi.sh install|upgrade latest|vX|DIR [native-bundle] [options]`. The mode is detected rather than taken from the first argument, and the native-bundle argument is ignored because releases carry the libraries.
 
-Fresh installation refuses existing or partially initialized identity. Core services start muted; microphone/camera capture remains off. Pair and authorize through the parent app, review the physical indicator and device permissions, then explicitly enable capture using the [security runbook](fambuddy-pi-security.md). The screen is set up when the hardware supports it; see [Buddy screen](buddy-display.md).
+Fresh installation refuses existing or partially initialized identity. Core services (firewall, hub, agent) start muted on a fresh install and are enabled at boot, so the Buddy comes back after a reboot or power cut with the listening setting a parent last chose (and the listener service only if it was enabled with `--enable-listening`); an upgrade enables them too; microphone/camera capture remains off. Pair and authorize through the parent app, review the physical indicator and device permissions, then explicitly enable capture: run the same one command with `--enable-listening` (see the [security runbook](fambuddy-pi-security.md)). The screen is set up when the hardware supports it; see [Buddy screen](buddy-display.md).
 
 While muted, check the installed system and native synthesis without opening audio hardware:
 
@@ -229,11 +271,13 @@ For source builds, the originals are in `devices/fambuddy/linux/systemd/` and `d
 
 ### Upgrade an existing Pi
 
-Mute Buddy in the parent app and stop installed capture/indicator services first. Keep a current backup of identity and encrypted storage. Then run the same one command (`--version v0.2.0` picks a release). The installer finds the existing installation and upgrades it.
+The upgrade stops capture and the indicator itself and starts them again afterwards, so no mute is needed. Keep a current backup of identity and encrypted storage. Then run the same one command (`--version v0.2.0` picks a release). The installer finds the existing installation and upgrades it.
 
-Upgrade reuses the installed parent origin and trusted LAN ranges; it does not detect a new network or widen firewall access. Advanced `--app-origin` and `--lan` overrides remain available. The native upgrade checks authenticated mute state (before it downloads anything else) and preserves existing identity/keys/database, every `agent.json`/`capture.json` setting and optional service state; `--redetect`, `--screen` and `--no-screen` change hardware settings on purpose. Its backup/rollback path is described in the [runbook](fambuddy-pi-security.md).
+Upgrade reuses the installed parent origin and trusted LAN ranges. When the one-command installer upgrades a Buddy that has moved to another home network (for example a new Wi-Fi), it detects that network the same way a fresh install does and trusts it as well, keeping the installed ranges, and says so ("FamBuddy is now on home network 192.168.20.0/24; allowing it too."). Without that, the Buddy's firewall refuses the parent app from the new network and the app shows "The FamBuddy is unavailable." Nothing is added when the Buddy is still on an installed network, when it is on several networks at once (choose with `--lan`), or when the network cannot be read. An explicit `--lan` (repeatable) is used exactly. The unattended signed updater never widens access: it keeps only the installed ranges. Advanced `--app-origin` overrides remain available. The native upgrade starts the installed hub and agent if they are stopped and checks that the agent authenticates to the hub (before it downloads anything else) and preserves existing identity/keys/database, every `agent.json`/`capture.json` setting and optional service state; `--redetect`, `--screen` and `--no-screen` change hardware settings on purpose. Its backup/rollback path is described in the [runbook](fambuddy-pi-security.md).
 
-Installs and upgrades also enable the signed updater (`fambuddy-updater.timer` and `.path`). It installs nothing until a parent presses "Update now" or turns automatic updates on; see [Signed updates](updates.md) for how it works, how to turn it off and how to roll back.
+A [Sibling](#install-a-sibling) is upgraded the same way, by running the installer again; it keeps its role.
+
+Installs and upgrades of a Buddy also enable the signed updater (`fambuddy-updater.timer` and `.path`). It installs nothing until a parent presses "Update now" or turns automatic updates on; see [Signed updates](updates.md) for how it works, how to turn it off and how to roll back.
 
 ### Upgrade from a local build
 
@@ -260,7 +304,7 @@ A local build has no `VERSION`, so the signed updater never replaces it automati
 Download the release assets on your workstation, verify them, and copy them to the Pi:
 
 ```sh
-gh release download v0.2.0 --repo swavan/vbuddy \
+gh release download v0.2.0 --repo vulturely/vbuddy \
   --pattern vbuddy-raspberry-pi-aarch64.tar.gz --pattern SHA256SUMS --pattern fambuddy-pi.sh \
   --dir target/raspberry-pi
 cd target/raspberry-pi

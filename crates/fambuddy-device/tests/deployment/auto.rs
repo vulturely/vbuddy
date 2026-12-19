@@ -3,7 +3,7 @@
 //! kiosk screen, and keeping installed settings unless asked to redetect.
 use super::{hardware_support as recorded, *};
 use fambuddy_device::{
-    application::services::deployment::{auto, screen},
+    application::services::deployment::{auto, screen, verification},
     domain::{
         hardware::{AutoOptions, ScreenChoice},
         local_ai,
@@ -77,10 +77,12 @@ fn options(f: &Fixture, screen: ScreenChoice, redetect: bool) -> AutoOptions {
             app_origin: "https://parent.example".into(),
             media: MediaOptions::default(),
             hardware: None,
+            role: None,
         },
         networks: vec![],
         screen,
         redetect,
+        listening: None,
     }
 }
 fn run(f: &Fixture, options: &AutoOptions) -> Result<(String, String)> {
@@ -178,6 +180,11 @@ fn fresh_pi5_install_turns_on_what_the_hardware_supports() {
         "systemctl enable --now fambuddy-updater.timer fambuddy-updater.path"
     ));
     assert!(ran(&f, "systemctl restart getty@tty1.service"));
+    // The Buddy comes back after a reboot.
+    assert!(ran(
+        &f,
+        "systemctl enable --now fambuddy-firewall.service fambuddy-hub.service fambuddy-agent.service"
+    ));
     for expected in [
         "FamBuddy installed on Raspberry Pi 5 Model B Rev 1.0 (4 GB RAM).",
         "plughw:CARD=MAX98357A,DEV=0 (I2S amplifier/DAC MAX98357A)",
@@ -191,17 +198,86 @@ fn fresh_pi5_install_turns_on_what_the_hardware_supports() {
     }
 }
 
+/// Every `hub.env` this run configured, so an origin cannot slip into any of them.
+fn origins(f: &Fixture) -> String {
+    f.repository
+        .writes
+        .borrow()
+        .iter()
+        .filter(|file| file.path.ends_with("hub.env"))
+        .map(|file| String::from_utf8_lossy(&file.body).into_owned())
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
 #[test]
-fn fresh_install_needs_root_and_the_parent_origin_and_creates_the_screen_account() {
+fn a_fresh_install_pairs_with_swavans_app_unless_told_otherwise_and_an_upgrade_keeps_its_own() {
+    // An installed FamBuddy upgraded without --app-origin keeps the address it was
+    // installed with: the default never replaces a saved setting.
+    let installed = fixture();
+    board(&installed, "pi4-2gb");
+    // The parent app this FamBuddy was installed with, which the upgrade must keep.
+    fs::write(
+        installed.repository.paths().root.join("hub.env"),
+        "FAMBUDDY_DATABASE=existing.db\nFAMBUDDY_APP_ORIGINS=https://parent.example\n",
+    )
+    .unwrap();
+    let mut without = options(&installed, ScreenChoice::Auto, false);
+    without.provision.app_origin.clear();
+    let (_, progress) = run(&installed, &without).unwrap();
+    assert!(!progress.contains("swavan"), "{progress}");
+    assert!(
+        !origins(&installed).contains("swavan"),
+        "{}",
+        origins(&installed)
+    );
+
+    // The advertised one-command install carries no --app-origin at all.
     let f = fixture();
     board(&f, "pi4-2gb");
     fresh(&f);
-    let mut missing = options(&f, ScreenChoice::Auto, false);
-    missing.provision.app_origin.clear();
-    assert!(run(&f, &missing)
+    let mut without = options(&f, ScreenChoice::Auto, false);
+    without.provision.app_origin.clear();
+    let (_, progress) = run(&f, &without).unwrap();
+    assert!(
+        progress.contains("pairing with https://vulture.swavan.com"),
+        "{progress}"
+    );
+    assert!(
+        origins(&f).contains("FAMBUDDY_APP_ORIGINS=https://vulture.swavan.com"),
+        "{}",
+        origins(&f)
+    );
+}
+
+#[test]
+fn an_incomplete_native_speech_bundle_is_refused_before_anything_is_downloaded_or_run() {
+    let f = fixture();
+    board(&f, "pi5-4gb");
+    with_ai(&f);
+    fresh(&f);
+    fs::remove_file(f.options.repo.join("target/native/lib/libvosk.so")).unwrap();
+    let error = run(&f, &options(&f, ScreenChoice::Auto, false))
         .unwrap_err()
-        .to_string()
-        .contains("--app-origin"));
+        .to_string();
+    assert!(error.contains("target/native/lib/libvosk.so"), "{error}");
+    assert!(error.contains("build-native-sdk.sh"), "{error}");
+    // Nothing ran and nothing was fetched: no apt, no model, no downtime.
+    assert!(f.host.commands.borrow().is_empty());
+    assert_eq!(model_downloads(&f), 0);
+
+    // A release carrying no bundle at all is an older one: an upgrade may keep the
+    // installed libraries, while a fresh install still insists on them.
+    let older = f._temp.path().join("older-release");
+    assert!(verification::require_speech_bundle(&f.repository, &older, false).is_ok());
+    assert!(verification::require_speech_bundle(&f.repository, &older, true).is_err());
+}
+
+#[test]
+fn fresh_install_needs_root_and_creates_the_screen_account() {
+    let f = fixture();
+    board(&f, "pi4-2gb");
+    fresh(&f);
     f.host.root.set(false);
     assert!(run(&f, &options(&f, ScreenChoice::Auto, false)).is_err());
     f.host.root.set(true);
@@ -230,6 +306,11 @@ fn upgrades_keep_settings_report_changed_hardware_and_redetect_on_request() {
     let (summary, progress) = run(&f, &options(&f, ScreenChoice::Auto, false)).unwrap();
     assert!(progress.contains("upgrading"), "{progress}");
     assert!(summary.contains("FamBuddy upgraded"), "{summary}");
+    // Installations from before boot start was enabled come back after a reboot too.
+    assert!(ran(
+        &f,
+        "systemctl enable fambuddy-firewall.service fambuddy-hub.service fambuddy-agent.service"
+    ));
     let installed = agent(&f);
     // A setting the installation lacked is added; everything else is kept.
     assert_eq!(installed["speaker"], "plughw:CARD=USB,DEV=0");
@@ -289,6 +370,10 @@ fn upgrades_keep_settings_report_changed_hardware_and_redetect_on_request() {
         .iter()
         .filter(|c| c.program == "curl" && c.args.iter().any(|a| a.contains("huggingface")))
         .count();
+    // An upgrade that keeps the screen restarts it on the new viewer and screen app.
+    f.host.commands.borrow_mut().clear();
+    run(&f, &options(&f, ScreenChoice::Auto, false)).unwrap();
+    assert!(ran(&f, "systemctl restart getty@tty1.service"));
     f.host.commands.borrow_mut().clear();
     let (summary, _) = run(&f, &options(&f, ScreenChoice::Off, false)).unwrap();
     assert!(downloads > 0);
@@ -308,12 +393,33 @@ fn upgrades_keep_settings_report_changed_hardware_and_redetect_on_request() {
 }
 
 #[test]
-fn an_upgrade_needs_the_parent_mute_before_anything_changes() {
+fn an_upgrade_stops_running_capture_itself_and_needs_no_parent_mute() {
     let f = fixture();
     board(&f, "pi3bplus-1gb");
     f.host.muted.set(false);
+    f.host.capture_active.set(true);
+    let (summary, _) = run(&f, &options(&f, ScreenChoice::Auto, false)).unwrap();
+    assert!(summary.contains("FamBuddy upgraded"), "{summary}");
+    assert!(ran(
+        &f,
+        "systemctl start fambuddy-firewall.service fambuddy-hub.service fambuddy-agent.service"
+    ));
+    assert!(ran(
+        &f,
+        "systemctl stop fambuddy-capture.service fambuddy-indicator.service"
+    ));
+    assert!(ran(&f, "systemctl start fambuddy-indicator.service"));
+    assert!(ran(&f, "systemctl start fambuddy-capture.service"));
+    assert!(f.host.capture_active.get());
+}
+
+#[test]
+fn an_upgrade_needs_the_installed_buddy_to_answer_before_anything_changes() {
+    let f = fixture();
+    board(&f, "pi3bplus-1gb");
+    f.host.unauthenticated.set(true);
     let error = run(&f, &options(&f, ScreenChoice::Auto, false)).unwrap_err();
-    assert!(error.to_string().contains("Mute"), "{error}");
+    assert!(error.to_string().contains("authenticate"), "{error}");
     assert!(!f
         .host
         .commands
@@ -648,3 +754,208 @@ fn the_text_reader_is_installed_only_with_a_camera_and_only_on_when_it_checks_ou
         "{summary}"
     );
 }
+
+fn listening_units(f: &Fixture) {
+    for path in [
+        "devices/fambuddy/linux/systemd/fambuddy-capture.service",
+        "devices/fambuddy/raspberry-pi/fambuddy-indicator.service",
+    ] {
+        let path = f.options.repo.join(path);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, "unit").unwrap();
+    }
+}
+fn position(f: &Fixture, line: &str) -> usize {
+    f.host
+        .commands
+        .borrow()
+        .iter()
+        .position(|c| {
+            std::iter::once(c.program.as_str())
+                .chain(c.args.iter().map(String::as_str))
+                .collect::<Vec<_>>()
+                .join(" ")
+                == line
+        })
+        .unwrap()
+}
+
+#[test]
+fn enable_listening_turns_the_microphone_service_on_and_disable_listening_turns_it_off() {
+    let f = fixture();
+    board(&f, "pi5-4gb");
+    listening_units(&f);
+    fs::write(
+        f.repository.paths().root.join("capture.json"),
+        r#"{"microphone":"plughw:2,0","socket":"/run/fambuddy/capture.sock"}"#,
+    )
+    .unwrap();
+    let mut options = options(&f, ScreenChoice::Auto, true);
+    options.listening = Some(true);
+    let (summary, _) = run(&f, &options).unwrap();
+    assert!(summary.contains("Listening:         on"), "{summary}");
+    for unit in ["fambuddy-capture.service", "fambuddy-indicator.service"] {
+        assert!(f.repository.paths().units.join(unit).is_file());
+    }
+    assert!(ran(
+        &f,
+        "systemctl enable fambuddy-indicator.service fambuddy-capture.service"
+    ));
+    // The light is on before the microphone.
+    assert!(
+        position(&f, "systemctl start fambuddy-indicator.service")
+            < position(&f, "systemctl start fambuddy-capture.service")
+    );
+
+    f.host.commands.borrow_mut().clear();
+    options.redetect = false;
+    options.listening = Some(false);
+    let (summary, _) = run(&f, &options).unwrap();
+    assert!(summary.contains("Listening:         off"), "{summary}");
+    assert!(ran(
+        &f,
+        "systemctl disable --now fambuddy-capture.service fambuddy-indicator.service"
+    ));
+
+    // Without either flag nothing about listening changes.
+    f.host.commands.borrow_mut().clear();
+    options.listening = None;
+    let (summary, _) = run(&f, &options).unwrap();
+    assert!(summary.contains("--enable-listening"), "{summary}");
+    assert!(!f
+        .host
+        .commands
+        .borrow()
+        .iter()
+        .any(|c| c.program == "systemctl"
+            && matches!(
+                c.args.first().map(String::as_str),
+                Some("enable" | "disable")
+            )
+            && c.args.iter().any(|a| a.contains("capture"))));
+}
+
+#[test]
+fn enable_listening_needs_a_microphone() {
+    let f = fixture();
+    board(&f, "pi4-2gb");
+    listening_units(&f);
+    let mut options = options(&f, ScreenChoice::Auto, false);
+    options.listening = Some(true);
+    let error = run(&f, &options).unwrap_err();
+    assert!(error.to_string().contains("No microphone"), "{error}");
+    assert!(!ran(
+        &f,
+        "systemctl enable fambuddy-indicator.service fambuddy-capture.service"
+    ));
+}
+
+#[test]
+fn an_upgrade_names_kept_sound_devices_by_card_so_renumbering_cannot_move_them() {
+    let f = fixture();
+    board(&f, "pi5-4gb");
+    let root = f.repository.paths().root.clone();
+    let mut agent = agent(&f);
+    agent["speaker"] = "plughw:0,0".into();
+    fs::write(root.join("agent.json"), agent.to_string()).unwrap();
+    // Card 3 is HDMI now, with nothing to record from: the microphone it named is gone.
+    fs::write(
+        root.join("capture.json"),
+        r#"{"microphone":"plughw:3,0","socket":"/run/fambuddy/capture.sock"}"#,
+    )
+    .unwrap();
+    let (summary, _) = run(&f, &options(&f, ScreenChoice::Auto, false)).unwrap();
+    assert_eq!(agent_speaker(&f), "plughw:CARD=MAX98357A,DEV=0");
+    let capture: serde_json::Value =
+        serde_json::from_slice(&fs::read(root.join("capture.json")).unwrap()).unwrap();
+    assert_eq!(capture["microphone"], "plughw:CARD=C920,DEV=0");
+    for expected in [
+        "speaker plughw:0,0 is now plughw:CARD=MAX98357A,DEV=0",
+        "microphone plughw:3,0 is now plughw:CARD=C920,DEV=0",
+    ] {
+        assert!(summary.contains(expected), "{expected}\n{summary}");
+    }
+    let allowed = fs::read_to_string(
+        f.repository
+            .paths()
+            .units
+            .join("fambuddy-capture.service.d/audio.conf"),
+    )
+    .unwrap();
+    assert!(allowed.contains("/dev/snd/pcmC2D0c"), "{allowed}");
+
+    // Names by card stay as they are.
+    let (summary, _) = run(&f, &options(&f, ScreenChoice::Auto, false)).unwrap();
+    assert!(!summary.contains("is now"), "{summary}");
+}
+fn agent_speaker(f: &Fixture) -> String {
+    agent(f)["speaker"].as_str().unwrap().to_owned()
+}
+
+/// The agent's media sandbox drop-in as installed: its `IPAddressAllow` is the trusted LAN.
+fn media_dropin(f: &Fixture) -> String {
+    fs::read_to_string(
+        f.repository
+            .paths()
+            .units
+            .join("fambuddy-agent.service.d/media.conf"),
+    )
+    .unwrap()
+}
+
+#[test]
+fn an_upgrade_on_a_new_home_network_also_trusts_it_and_says_so() {
+    let f = fixture();
+    board(&f, "pi3bplus-1gb");
+    // Installed on 10.0.0.0/24; the Buddy is now on Wi-Fi at 192.168.20.237.
+    network_host(&f, json!([lan_interface("wlan0", "192.168.20.237")]));
+    let (summary, progress) = run(&f, &options(&f, ScreenChoice::Auto, false)).unwrap();
+    assert!(summary.contains("FamBuddy upgraded"), "{summary}");
+    assert!(
+        progress.contains("FamBuddy is now on home network 192.168.20.0/24; allowing it too."),
+        "{progress}"
+    );
+    let sandbox = media_dropin(&f);
+    assert!(
+        sandbox.contains("10.0.0.0/24") && sandbox.contains("192.168.20.0/24"),
+        "{sandbox}"
+    );
+}
+
+#[test]
+fn an_upgrade_keeps_the_installed_network_when_it_is_still_home_or_unclear() {
+    for interfaces in [
+        // Still on the installed network: nothing to add.
+        json!([lan_interface("wlan0", "10.0.0.7")]),
+        // Two networks at once: someone must choose with --lan, so nothing is added.
+        json!([
+            lan_interface("eth0", "192.168.5.2"),
+            lan_interface("wlan0", "192.168.20.2")
+        ]),
+    ] {
+        let f = fixture();
+        board(&f, "pi3bplus-1gb");
+        network_host(&f, interfaces);
+        let (_, progress) = run(&f, &options(&f, ScreenChoice::Auto, false)).unwrap();
+        assert!(!progress.contains("now on home network"), "{progress}");
+        let sandbox = media_dropin(&f);
+        assert!(sandbox.contains("10.0.0.0/24"), "{sandbox}");
+        assert!(!sandbox.contains("192.168."), "{sandbox}");
+    }
+    // An explicit --lan is used exactly, with no detection.
+    let f = fixture();
+    board(&f, "pi3bplus-1gb");
+    network_host(&f, json!([lan_interface("wlan0", "192.168.20.237")]));
+    let mut chosen = options(&f, ScreenChoice::Auto, false);
+    chosen.networks = vec!["172.16.4.0/24".into()];
+    let (_, progress) = run(&f, &chosen).unwrap();
+    assert!(!progress.contains("now on home network"), "{progress}");
+    let sandbox = media_dropin(&f);
+    assert!(
+        sandbox.contains("172.16.4.0/24") && !sandbox.contains("192.168.20"),
+        "{sandbox}"
+    );
+}
+
+#[path = "sibling.rs"]
+mod sibling;

@@ -2,7 +2,7 @@
 use fambuddy_device::{
     adapters::linux::{
         display_ipc::{
-            peer_uid, read_preview, read_snapshot, send_control, wifi_join, wifi_scan,
+            peer_uid, read_preview, read_snapshot, send_control, setup_code, wifi_join, wifi_scan,
             DisplayServer, DisplaySource,
         },
         viewer,
@@ -14,6 +14,7 @@ use fambuddy_device::{
             Snapshot,
         },
         network::{JoinFailure, WifiJoin, WifiNetwork},
+        pairing::{envelope, qr_png, SetupDisplay, SetupFailure, SetupKind, SetupRequest},
     },
     repositories::display::FileAssets,
 };
@@ -29,6 +30,8 @@ use std::{
 };
 
 const JPEG: &[u8] = &[0xff, 0xd8, 0xff, 0xd9];
+const FINGERPRINT: &str = "AB:CD:EF:01:23:45:67:89:AB:CD:EF:01:23:45:67:89:AB:CD:EF:01:23:45:67:89:AB:CD:EF:01:23:45:67:89";
+const EXPIRES_AT: i64 = 1_700_000_000_000;
 struct Fake {
     snapshot: Snapshot,
     preview: Option<Vec<u8>>,
@@ -65,6 +68,27 @@ impl DisplayPort for Fake {
             "1234" => Ok(()),
             "0000" => Err(JoinFailure::Locked),
             _ => Err(JoinFailure::Pin),
+        }
+    }
+    fn setup_code(&self, request: SetupRequest) -> Result<SetupDisplay, SetupFailure> {
+        match request.pin() {
+            "1234" => Ok(SetupDisplay {
+                image: qr_png(
+                    &envelope(
+                        request.kind(),
+                        format!("vfp_{}", "a1b2c3d4".repeat(8)),
+                        Some("fambuddy"),
+                        Some(5443),
+                        FINGERPRINT,
+                    )
+                    .encode()
+                    .unwrap(),
+                )
+                .unwrap(),
+                expires_at: EXPIRES_AT,
+            }),
+            "0000" => Err(SetupFailure::Locked),
+            _ => Err(SetupFailure::Pin),
         }
     }
 }
@@ -225,6 +249,34 @@ fn socket_serves_frames_and_only_the_screen_controls() {
             wifi_join(&path, join("0000")).unwrap(),
             Err(JoinFailure::Locked)
         );
+        let ask = |pin: &str| SetupRequest::new(pin, SetupKind::Lan).unwrap();
+        let shown = setup_code(&path, ask("1234")).unwrap().unwrap();
+        assert!(shown.image.starts_with(&[0x89, b'P', b'N', b'G']));
+        assert_eq!(shown.expires_at, EXPIRES_AT);
+        assert!(matches!(
+            setup_code(&path, ask("0000")).unwrap(),
+            Err(SetupFailure::Locked)
+        ));
+        assert!(matches!(
+            setup_code(&path, ask("9999")).unwrap(),
+            Err(SetupFailure::Pin)
+        ));
+        for body in [
+            b"{\"action\":\"setup_code\",\"kind\":\"lan\"}\n".as_slice(),
+            b"{\"action\":\"setup_code\",\"kind\":\"carrier-pigeon\",\"pin\":\"1234\"}\n",
+            b"{\"action\":\"setup_code\",\"kind\":\"lan\",\"pin\":\"12\"}\n",
+            b"{\"action\":\"setup_code\",\"kind\":\"lan\",\"pin\":1234}\n",
+            b"{\"action\":\"setup_code\",\"kind\":\"lan\",\"pin\":\"1234\",\"extra\":1}\n",
+        ] {
+            let mut client = UnixStream::connect(&path).unwrap();
+            client
+                .set_read_timeout(Some(Duration::from_secs(1)))
+                .unwrap();
+            client.write_all(body).unwrap();
+            let mut result = Vec::new();
+            let _ = client.read_to_end(&mut result);
+            assert!(result.is_empty(), "{}", String::from_utf8_lossy(body));
+        }
         for body in [
             b"{\"action\":\"wifi_join\",\"ssid\":\"Home\",\"password\":\"short\",\"pin\":\"1234\"}\n".as_slice(),
             b"{\"action\":\"wifi_join\",\"ssid\":\"Home\",\"password\":7,\"pin\":\"1234\"}\n",
@@ -547,6 +599,55 @@ async fn real_http_requires_origin_and_token_and_never_serves_private_files() {
     )
     .await;
     assert!(wrong.contains(r#""reason":"pin""#));
+    let qr = send(
+        address,
+        "/api/pairing",
+        &allowed,
+        "POST",
+        r#"{"action":"setup_code","kind":"lan","pin":"1234"}"#,
+    )
+    .await;
+    assert!(qr.starts_with("HTTP/1.1 200"));
+    assert!(qr.to_lowercase().contains("content-type: image/png"));
+    assert!(qr
+        .to_lowercase()
+        .contains(&format!("x-buddy-setup-expires-at: {EXPIRES_AT}")));
+    assert!(qr.contains("PNG"), "the body is the image itself");
+    // The code is in the pixels. It must not also be in the reply.
+    assert!(!qr.contains("vfp_"));
+    let locked = send(
+        address,
+        "/api/pairing",
+        &allowed,
+        "POST",
+        r#"{"action":"setup_code","kind":"lan","pin":"0000"}"#,
+    )
+    .await;
+    assert!(locked.starts_with("HTTP/1.1 409"));
+    assert!(locked.contains(r#""reason":"locked""#));
+    // One surface per request: neither accepts the other's.
+    for (path, body) in [
+        ("/api/pairing", r#"{"action":"wifi_scan"}"#),
+        (
+            "/api/wifi",
+            r#"{"action":"setup_code","kind":"lan","pin":"1234"}"#,
+        ),
+        (
+            "/api/control",
+            r#"{"action":"setup_code","kind":"lan","pin":"1234"}"#,
+        ),
+        (
+            "/api/pairing",
+            r#"{"action":"setup_code","kind":"lan","pin":"12"}"#,
+        ),
+    ] {
+        assert!(
+            send(address, path, &allowed, "POST", body)
+                .await
+                .starts_with("HTTP/1.1 400"),
+            "{path} {body}"
+        );
+    }
     for (path, body) in [
         ("/api/wifi", mute),
         ("/api/control", r#"{"action":"wifi_scan"}"#),
@@ -818,23 +919,27 @@ fn viewer_startup_failures_and_headless_http_shutdown_are_observable() {
     command.env("FAMBUDDY_VIEWER_PORT", port.to_string());
     let child = command.spawn().unwrap();
     let deadline = Instant::now() + Duration::from_secs(4);
+    // One whole request per attempt: a connection accepted or reset while the viewer is
+    // still starting is retried like a refused one, until the deadline.
+    let get = || -> std::io::Result<String> {
+        let mut stream = std::net::TcpStream::connect((std::net::Ipv4Addr::LOCALHOST, port))?;
+        stream.set_read_timeout(Some(Duration::from_secs(1)))?;
+        write!(
+            stream,
+            "GET / HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n"
+        )?;
+        let mut response = String::new();
+        stream.read_to_string(&mut response)?;
+        Ok(response)
+    };
     loop {
-        if let Ok(mut stream) = std::net::TcpStream::connect((std::net::Ipv4Addr::LOCALHOST, port))
-        {
-            stream
-                .set_read_timeout(Some(Duration::from_secs(1)))
-                .unwrap();
-            write!(
-                stream,
-                "GET / HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n"
-            )
-            .unwrap();
-            let mut response = String::new();
-            stream.read_to_string(&mut response).unwrap();
-            assert!(response.starts_with("HTTP/1.1 200"));
-            break;
+        if let Ok(response) = get() {
+            if !response.is_empty() {
+                assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+                break;
+            }
         }
-        assert!(Instant::now() < deadline, "headless viewer failed to bind");
+        assert!(Instant::now() < deadline, "headless viewer failed to serve");
         std::thread::sleep(Duration::from_millis(10));
     }
     // Graceful Ctrl-C must release the listener and finish the server task.

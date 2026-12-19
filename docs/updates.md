@@ -28,9 +28,9 @@ Three pieces, each with the least it needs:
 - **Updater** (`fambuddy-updater.service`, root, one-shot). Runs `fambuddy-device update`. Started by `fambuddy-updater.timer` (15 minutes after boot, then every 6 hours, randomized by up to 30 minutes) and by `fambuddy-updater.path` whenever the agent changes its request.
 - **Hub** stores the parent's choices and the device's reports; it never downloads or installs anything.
 
-Each updater run:
+Each updater run first takes the upgrade lock. While an install or another update holds it (the timer can fire while `fambuddy-pi.sh` is still running), the run skips with `{"skipped": …}` and succeeds; the timer checks again later. Otherwise it:
 
-1. Reads the latest release tag of `swavan/vbuddy` from the GitHub API, then downloads that tag's `SHA256SUMS` and `SHA256SUMS.sig` over HTTPS (`curl`, HTTPS only, TLS 1.2+, size and time limits) into `/var/lib/fambuddy-updater/download` (root only).
+1. Reads the latest release tag of the public `vulturely/vbuddy` repository from the GitHub API, then downloads that tag's `SHA256SUMS` and `SHA256SUMS.sig` over HTTPS (`curl`, HTTPS only, TLS 1.2+, size and time limits) into `/var/lib/fambuddy-updater/download` (root only).
 2. Verifies the signature with the public key built into the binary, then compares the tag with `/opt/fambuddy/VERSION`. It writes the result to the status file. A network failure leaves the last status; a release that fails verification is reported `FAILED` and nothing is advertised.
 3. Stops here unless the agent's request asks to install and policy allows it (a newer release; not a release that already failed, for an automatic update).
 4. Downloads the archive, checks it against the signed checksum, unpacks it, checks every file against the archive's own `SHA256SUMS`, and checks that its `VERSION` is the verified tag. The release's own native Vosk/Piper libraries are installed with it (an older release without them reuses the installed ones); the installed voice models are reused.
@@ -38,7 +38,7 @@ Each updater run:
 6. Reports `INSTALLING`, stops capture and the indicator if they run, and runs the reviewed upgrade (stage, swap, configuration, units, firewall, restart hub and agent, verify, roll back on failure). It then starts capture and the indicator again if they were running, and restarts the screen's login if the screen is set up.
 7. Reports `CURRENT` with the new version, or `FAILED` after a rollback, and removes the downloads.
 
-The reviewed administrator upgrade requires a parent's mute so nothing can listen during the swap. The updater path replaces that one precondition: it stops the capture service (the only process with the microphone and camera) itself, the upgrade still refuses to run while capture or the indicator is active, and afterwards the agent must authenticate to the hub. Everything else in the upgrade is the same code.
+The legacy `fambuddy-device upgrade` command requires a parent's mute so nothing can listen during the swap. The updater, and the one-command installer (`fambuddy-pi.sh`), replace that one precondition: it stops the capture service (the only process with the microphone and camera) itself, the upgrade still refuses to run while capture or the indicator is active, and afterwards the agent must authenticate to the hub. Everything else in the upgrade is the same code.
 
 What the updater does not do: install system packages, download models, change the parent origin or the trusted LAN, or touch keys, identity or the database. A release that needs any of those is installed by hand (see [Upgrade an existing Pi](platform-build-deploy.md#upgrade-an-existing-pi)).
 
@@ -46,7 +46,8 @@ What the updater does not do: install system packages, download models, change t
 
 - CI signs each release: Ed25519 over the bytes `vbuddy-release <tag>\n` followed by the release's `SHA256SUMS`. Binding the tag stops an old signed release being served as a newer one.
 - The device has only the public key (`RELEASE_PUBLIC_KEY` in `crates/fambuddy-device/src/domain/update.rs`). It refuses a release when the signature does not verify for that exact tag, when the archive's SHA-256 is not the signed one, or when the tag is not newer than the installed one (no downgrades).
-- The GitHub API only names the latest tag. Downloads go to fixed `https://github.com/swavan/vbuddy/releases/download/<tag>/...` addresses built from a tag that must look like `v1`…`v1.2.3.4`.
+- Releases are published to the public repository `vulturely/vbuddy` (the source repository is private), with the same signed assets: CI uploads them there only after signing and publishing the private release. A device trusts the signature, not the repository.
+- The GitHub API only names the latest tag. Downloads go to fixed `https://github.com/vulturely/vbuddy/releases/download/<tag>/...` addresses built from a tag that must look like `v1`…`v1.2.3.4`.
 - The agent is less trusted than the updater. The most a misbehaving agent can do is ask for the newest signed release at a bad moment; it cannot pick an older or unsigned one.
 - The placeholder key in the source is not a key: a build that still carries it refuses every update.
 - A local build has no `VERSION`, so its installed version is unknown and it is never updated automatically. Install a published release once to start receiving updates.
@@ -94,7 +95,7 @@ To go back to an older release by hand, use the reviewed upgrade with that relea
 
 ```sh
 sudo systemctl disable --now fambuddy-updater.timer fambuddy-updater.path
-curl -fsSL https://github.com/swavan/vbuddy/releases/latest/download/fambuddy-pi.sh \
+curl -fsSL https://github.com/vulturely/vbuddy/releases/latest/download/fambuddy-pi.sh \
   | sudo bash -s -- --version v0.1.56
 ```
 

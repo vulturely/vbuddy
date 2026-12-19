@@ -540,6 +540,20 @@ button.control:disabled {
   min-height: 56px;
   font-size: 22px;
 }
+/*
+ * One pixel per QR module, scaled by whole numbers with no smoothing, so every
+ * module edge stays on a pixel boundary and a phone camera sees square modules.
+ * The agent renders the symbol small for exactly this reason.
+ */
+.setup-qr {
+  width: min(60vmin, 320px);
+  height: auto;
+  margin: 0 auto;
+  background: #fff;
+  padding: 8px;
+  border-radius: 10px;
+  image-rendering: pixelated;
+}
 /* Dark theme: the same layout on a deep green night background. */
 .buddy-screen[data-theme="dark"],
 .buddy-screen[data-theme="dark"] .wifi-panel {

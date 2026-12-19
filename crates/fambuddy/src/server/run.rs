@@ -39,8 +39,10 @@ pub(super) async fn serve(hub: Hub) -> Result<(), Box<dyn std::error::Error>> {
         }
     });
     let origins = std::env::var("FAMBUDDY_APP_ORIGINS")?;
-    let router = api::app_origins(api::router(hub, None), &origins)?;
     let (cert, key) = super::configuration::tls_identity()?;
+    // Read before the hub is handed over, so the fingerprint it offers a parent is the
+    // one this transport is about to serve.
+    let router = api::app_origins(api::router(hub.with_certificate(&cert), None), &origins)?;
     let tls = tonic::transport::ServerTlsConfig::new()
         .identity(tonic::transport::Identity::from_pem(cert, key));
     tonic::transport::Server::builder()

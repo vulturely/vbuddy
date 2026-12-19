@@ -20,7 +20,7 @@ pub const RELEASE_PUBLIC_KEY: &str = "2F811apTDprEuyl47sIoInjXoMdg0DclKpOWdAfDDx
 /// Marks a build with no release key configured.
 pub const PLACEHOLDER_KEY: &str = "UNCONFIGURED-RELEASE-KEY-SEE-docs/updates.md";
 /// The only repository releases come from.
-pub const RELEASE_REPOSITORY: &str = "swavan/vbuddy";
+pub const RELEASE_REPOSITORY: &str = "vulturely/vbuddy";
 /// The release archive the Pi installs, as named in `SHA256SUMS`.
 pub const ARCHIVE: &str = "vbuddy-raspberry-pi-aarch64.tar.gz";
 /// Bounds for every downloaded file.

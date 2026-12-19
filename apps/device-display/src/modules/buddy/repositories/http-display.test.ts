@@ -217,3 +217,78 @@ describe("Wi-Fi requests", () => {
     await expect(large.wifi(token, { action: "wifi_scan" })).rejects.toThrow();
   });
 });
+
+describe("asking for a setup code", () => {
+  const png = () =>
+    new Response(new Uint8Array([0x89, 0x50, 0x4e, 0x47, 1, 2, 3]), {
+      headers: {
+        "Content-Type": "image/png",
+        "X-Buddy-Setup-Expires-At": "1700000000000",
+      },
+    });
+
+  it("sends the request from this page and gets the image itself back", async () => {
+    const { repository: source, request } = repository(png());
+    const reply = await source.pairing(token, {
+      action: "setup_code",
+      kind: "lan",
+      pin: "482913",
+    });
+    expect("image" in reply && reply.image.size).toBe(7);
+    expect("expiresAt" in reply && reply.expiresAt).toBe(1_700_000_000_000);
+    expect(request).toHaveBeenCalledWith("/api/pairing", {
+      method: "POST",
+      headers: {
+        "X-Buddy-Display-Token": token,
+        "Content-Type": "application/json",
+      },
+      body: '{"action":"setup_code","kind":"lan","pin":"482913"}',
+      cache: "no-store",
+      credentials: "omit",
+      redirect: "error",
+    });
+  });
+
+  it("hands a refusal back to be checked, and nothing else", async () => {
+    const { repository: refused } = repository(
+      new Response('{"reason":"locked"}', {
+        status: 409,
+        headers: { "Content-Type": "application/json" },
+      }),
+    );
+    expect(
+      await refused.pairing(token, {
+        action: "setup_code",
+        kind: "lan",
+        pin: "482913",
+      }),
+    ).toEqual({ refusal: { reason: "locked" } });
+  });
+
+  it("refuses a reply that is not the image the screen will show", async () => {
+    const ask = (source: HttpDisplayRepository) =>
+      source.pairing(token, {
+        action: "setup_code",
+        kind: "lan",
+        pin: "482913",
+      });
+    for (const response of [
+      // Anything but an image: a page, a JSON body, or nothing at all.
+      new Response("<html>", { headers: { "Content-Type": "text/html" } }),
+      new Response(new Uint8Array(), {
+        headers: { "Content-Type": "image/png" },
+      }),
+      new Response(new Uint8Array(17 * 1024), {
+        headers: { "Content-Type": "image/png" },
+      }),
+      // A status that is not a refusal is the screen losing the agent.
+      new Response("nope", { status: 403 }),
+      new Response("nope", { status: 500 }),
+      new Response(`{"reason":"${"x".repeat(2048)}"}`, { status: 409 }),
+      new Response("not json", { status: 409 }),
+    ]) {
+      const { repository: source } = repository(response);
+      await expect(ask(source)).rejects.toThrow();
+    }
+  });
+});

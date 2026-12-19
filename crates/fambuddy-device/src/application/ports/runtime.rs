@@ -77,6 +77,13 @@ pub mod gateway {
         std::pin::Pin<Box<dyn std::future::Future<Output = crate::Result<T>> + Send>>;
     pub trait GatewayPort: Send + Sync {
         fn command(&self, command: Command) -> Reply<GatewayOutput>;
+        /// A one-use setup code for a parent at the screen. Separate from `command`
+        /// because the reply carries the code itself, which `GatewayOutput` — a parent's
+        /// response body and watch payload — must never do.
+        fn mint_setup_code(
+            &self,
+            request: fambuddy::grpc::MintSetupCodeRequest,
+        ) -> Reply<fambuddy::grpc::MintSetupCodeResponse>;
         fn watch(&self) -> Reply<tonic::codegen::BoxStream<WatchDeviceResponse>>;
         /// The family server's voice through the hub; an error means use the device voice.
         fn speak(

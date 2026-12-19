@@ -171,3 +171,57 @@ fn tesseract_reads_a_photo_of_a_page_offline() {
     assert!(text.to_uppercase().contains("HELLO"), "{text:?}");
     assert_eq!(fambuddy::domain::actions::reading::clean(&text), "HELLO");
 }
+
+#[test]
+fn the_reader_is_confined_to_its_limits_and_refused_once_its_parent_is_gone() {
+    // Confinement changes the calling process, so it runs in a child copy of this test.
+    const MARKER: &str = "FAMBUDDY_TEST_READER_CONFINEMENT";
+    if std::env::var_os(MARKER).is_none() {
+        let output = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "adapters::linux::ocr::tests::the_reader_is_confined_to_its_limits_and_refused_once_its_parent_is_gone",
+                "--nocapture",
+            ])
+            .env(MARKER, "1")
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(
+            String::from_utf8_lossy(&output.stdout).contains("1 passed"),
+            "{}",
+            String::from_utf8_lossy(&output.stdout)
+        );
+        return;
+    }
+    let parent = unsafe { libc::getppid() };
+    // A reader forked after the capture process died belongs to someone else: refused
+    // before any limit is applied.
+    let orphaned = confine(parent + 1, &[(libc::RLIMIT_CORE, 0)]).unwrap_err();
+    assert!(orphaned.to_string().contains("parent exited"), "{orphaned}");
+    let current = |resource| {
+        let mut limit = libc::rlimit {
+            rlim_cur: 0,
+            rlim_max: 0,
+        };
+        assert_eq!(unsafe { libc::getrlimit(resource, &mut limit) }, 0);
+        (limit.rlim_cur, limit.rlim_max)
+    };
+    let before = current(libc::RLIMIT_CPU);
+    // Limits this test process can live with (a file size limit of 0 would stop it
+    // writing anything), held as both the soft and the hard value.
+    confine(parent, &[(libc::RLIMIT_CORE, 0), (libc::RLIMIT_CPU, 600)]).unwrap();
+    assert_eq!(current(libc::RLIMIT_CORE), (0, 0));
+    assert_eq!(current(libc::RLIMIT_CPU), (600, 600));
+    assert_ne!(before, (600, 600));
+    // A limit the kernel refuses ends the confinement with its error, before any later
+    // limit, so the reader is never started half-confined.
+    let refused = confine(parent, &[(1000, 0), (libc::RLIMIT_CPU, 300)]).unwrap_err();
+    assert_eq!(refused.raw_os_error(), Some(libc::EINVAL), "{refused}");
+    assert_eq!(current(libc::RLIMIT_CPU), (600, 600));
+}

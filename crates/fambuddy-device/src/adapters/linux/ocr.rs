@@ -97,33 +97,42 @@ impl Tesseract {
             .stderr(Stdio::null());
         // Only async-signal-safe calls between fork and exec: the kernel kills the reader
         // with the capture process, and limits what it may use.
+        let limits = [
+            (libc::RLIMIT_AS, memory),
+            (libc::RLIMIT_CPU, cpu),
+            (libc::RLIMIT_FSIZE, 0),
+            (libc::RLIMIT_CORE, 0),
+        ];
         unsafe {
-            command.pre_exec(move || {
-                if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL) != 0 {
-                    return Err(std::io::Error::last_os_error());
-                }
-                if libc::getppid() != parent {
-                    return Err(std::io::Error::other("Text reader parent exited"));
-                }
-                for (resource, value) in [
-                    (libc::RLIMIT_AS, memory),
-                    (libc::RLIMIT_CPU, cpu),
-                    (libc::RLIMIT_FSIZE, 0),
-                    (libc::RLIMIT_CORE, 0),
-                ] {
-                    let limit = libc::rlimit {
-                        rlim_cur: value,
-                        rlim_max: value,
-                    };
-                    if libc::setrlimit(resource, &limit) != 0 {
-                        return Err(std::io::Error::last_os_error());
-                    }
-                }
-                Ok(())
-            });
+            command.pre_exec(move || confine(parent, &limits));
         }
         Ok(command.spawn()?)
     }
+}
+
+/// The reader's confinement, run in the forked child before exec: killed when the
+/// capture process dies (and refused if it already has), and held to `limits` as both the
+/// soft and the hard value. Only async-signal-safe calls.
+fn confine(
+    parent: libc::pid_t,
+    limits: &[(libc::__rlimit_resource_t, libc::rlim_t)],
+) -> std::io::Result<()> {
+    if unsafe { libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL) } != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    if unsafe { libc::getppid() } != parent {
+        return Err(std::io::Error::other("Text reader parent exited"));
+    }
+    for &(resource, value) in limits {
+        let limit = libc::rlimit {
+            rlim_cur: value,
+            rlim_max: value,
+        };
+        if unsafe { libc::setrlimit(resource, &limit) } != 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+    }
+    Ok(())
 }
 
 /// Everything the reader writes until it closes its output, within the deadline and at

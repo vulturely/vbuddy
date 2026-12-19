@@ -42,6 +42,10 @@ impl<F: RuntimeRepository, M: ModelRepository, H: NativeCommandHost> CommandServ
                     Ok(Output::Silent)
                 }
             }
+            Command::ListenTest { config, seconds } => {
+                let config = startup::configuration(self.files, &config)?;
+                Ok(Output::Json(self.host.listen_test(&config, seconds)?))
+            }
             Command::GatewayStatus(path) => {
                 let config = startup::configuration(self.files, &path)?;
                 let material = startup::gateway_material(self.files, &config)?;

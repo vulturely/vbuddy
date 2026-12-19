@@ -101,6 +101,11 @@ async fn connected(
     let mut previous = String::new();
     let mut media: Option<(Uuid, String, Option<String>)> = None;
     let binding: &Binding = &remote.session.binding;
+    // Homework takes the on-device AI up to a few minutes, so it runs beside this loop
+    // (which keeps checking revocation) and its reply is published when it is done. One
+    // at a time: the model writes one draft at a time anyway.
+    let (written, mut homework) = tokio::sync::mpsc::channel::<Value>(1);
+    let mut writing = false;
     loop {
         tokio::select! {
             biased;
@@ -113,6 +118,22 @@ async fn connected(
                     Err(_) => continue, // Forged or replayed packets never dispatch.
                 };
                 let request: dispatch::RemoteRequest = serde_json::from_value(envelope.payload).map_err(|_| Error::Invalid)?;
+                if request.homework.is_some() {
+                    if writing {
+                        publish(hub, &mut client, remote, json!({"request":envelope.id,"error":"The FamBuddy is already writing homework. Try again in a moment."})).await?;
+                        continue;
+                    }
+                    writing = true;
+                    let (hub, binding, written) = (hub.clone(), binding.clone(), written.clone());
+                    tokio::spawn(async move {
+                        let payload = match dispatch::homework(&hub, parent, &binding, request).await {
+                            Ok(draft) => json!({"request":envelope.id,"homework":draft}),
+                            Err(error) => json!({"request":envelope.id,"error":error.to_string()}),
+                        };
+                        let _ = written.send(payload).await;
+                    });
+                    continue;
+                }
                 // Prepare only an empty acknowledgement while the channel is active;
                 // publish it only after revocation succeeds. No content follows revocation.
                 let media_token = request.media.as_ref().map(|_|request.token.clone());
@@ -134,6 +155,11 @@ async fn connected(
                     Err(error) => json!({"request":envelope.id,"error":error.to_string()}),
                 };
                 // Never retry an ambiguous command or ciphertext submission.
+                publish(hub, &mut client, remote, payload).await?;
+            },
+            Some(payload) = homework.recv() => {
+                writing = false;
+                // Published only while the channel still serves: revocation ends this loop.
                 publish(hub, &mut client, remote, payload).await?;
             },
             changed = changes.changed() => { changed.map_err(|_| Error::Invalid)?; },

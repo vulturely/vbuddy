@@ -19,6 +19,12 @@ impl From<Error> for Status {
             Error::InvalidLicense | Error::ExpiredLicense | Error::Unlicensed(_) => {
                 Self::failed_precondition(error.to_string())
             }
+            Error::Sibling | Error::NoAi(_) | Error::ProviderFailed(_) | Error::VoicesFull => {
+                Self::failed_precondition(error.to_string())
+            }
+            Error::InvalidName => Self::invalid_argument(error.to_string()),
+            Error::NameTaken => Self::already_exists(error.to_string()),
+            Error::ClockNotReady => Self::unavailable(error.to_string()),
         }
     }
 }
@@ -62,9 +68,37 @@ impl TryFrom<protocol::Output> for wire::GatewayOutput {
                             .expires_at
                             .map(|at| at.to_rfc3339())
                             .unwrap_or_default(),
+                        development: settings.license.development,
                     }),
                     ai_mode: settings.ai_mode.code(),
                     local_ai: settings.local_ai,
+                    role: settings.role.code(),
+                    name: settings.name,
+                    local_ai_status: settings.local_ai_status.code(),
+                    enrollment: settings.enrollment.map(|enrollment| wire::VoiceEnrollment {
+                        id: enrollment.id.to_string(),
+                        stage: enrollment.stage.code(),
+                        message: enrollment.message,
+                        expires_at: chrono::DateTime::from_timestamp(enrollment.expires_at, 0)
+                            .map(|at| at.to_rfc3339())
+                            .unwrap_or_default(),
+                        speaker: enrollment
+                            .speaker
+                            .map(|id| id.to_string())
+                            .unwrap_or_default(),
+                    }),
+                    screen: Some(wire::ScreenStatus {
+                        reported: settings.screen.reported,
+                        volume: settings.screen.volume.into(),
+                        theme: settings.screen.theme.code(),
+                        muted: settings.screen.muted,
+                        request: settings.screen.request.map(|request| wire::ScreenRequest {
+                            id: request.id.to_string(),
+                            volume: request.volume.map(Into::into),
+                            theme: request.theme.code(),
+                            unmute: request.unmute,
+                        }),
+                    }),
                 })
                 .collect(),
             turns: value.turns.into_iter().map(Into::into).collect(),
@@ -75,6 +109,17 @@ impl TryFrom<protocol::Output> for wire::GatewayOutput {
                     speaker: label.speaker.to_string(),
                     name: label.name,
                     role: label.role.code(),
+                })
+                .collect(),
+            phones: value
+                .phones
+                .into_iter()
+                .map(|phone| wire::ParentPhone {
+                    id: phone.id.to_string(),
+                    paired_at: stamp(phone.paired),
+                    last_seen_at: stamp(phone.seen),
+                    expires_at: stamp(Some(phone.expires)),
+                    current: phone.current,
                 })
                 .collect(),
             captions: value
@@ -148,6 +193,15 @@ impl From<protocol::View> for wire::TurnReview {
                     .unwrap_or_default(),
             }),
             answered_by: value.answered_by.code(),
+            question: value.question,
+            history: value
+                .history
+                .into_iter()
+                .map(|exchange| wire::ConversationExchange {
+                    question: exchange.question,
+                    answer: exchange.answer,
+                })
+                .collect(),
         }
     }
 }
@@ -161,5 +215,29 @@ fn stage(value: Stage) -> wire::TurnStage {
         Stage::PlaybackClaimed => wire::TurnStage::PlaybackClaimed,
         Stage::Cancelled => wire::TurnStage::Cancelled,
         Stage::NeedsParent => wire::TurnStage::NeedsParent,
+    }
+}
+
+/// Milliseconds as a wire timestamp; empty when the hub has no record of the moment,
+/// which a client shows as unknown rather than as the epoch.
+fn stamp(at: Option<i64>) -> String {
+    at.and_then(chrono::DateTime::from_timestamp_millis)
+        .map(|at| at.to_rfc3339())
+        .unwrap_or_default()
+}
+
+impl From<crate::domain::homework::Draft> for wire::HomeworkDraft {
+    fn from(draft: crate::domain::homework::Draft) -> Self {
+        Self {
+            title: draft.title,
+            questions: draft
+                .questions
+                .into_iter()
+                .map(|question| wire::HomeworkQuestion {
+                    question: question.question,
+                    answer: question.answer,
+                })
+                .collect(),
+        }
     }
 }

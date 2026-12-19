@@ -58,6 +58,34 @@ impl FamBuddyGatewayService for Server {
     ) -> Result<Response<wire::ParentCommandResponse>, Status> {
         Err(Status::unimplemented("Unsupported test RPC"))
     }
+    /// Answers like the hub: a device bearer and a known scope, or a refusal whose code
+    /// is the only thing the screen may learn.
+    async fn mint_setup_code(
+        &self,
+        request: Request<wire::MintSetupCodeRequest>,
+    ) -> Result<Response<wire::MintSetupCodeResponse>, Status> {
+        if request
+            .metadata()
+            .get("authorization")
+            .and_then(|v| v.to_str().ok())
+            != Some("Bearer vrd_test")
+        {
+            return Err(Status::permission_denied("PRIVATE mint diagnostic"));
+        }
+        if self.denied.load(Ordering::Acquire) {
+            return Err(Status::resource_exhausted("PRIVATE lockout diagnostic"));
+        }
+        let request = request.into_inner();
+        if request.scope != wire::SetupScope::Lan as i32 {
+            return Err(Status::failed_precondition("PRIVATE scope diagnostic"));
+        }
+        assert_eq!(request.pin, "482913");
+        Ok(Response::new(wire::MintSetupCodeResponse {
+            code: "vfp_minted".into(),
+            expires_at_ms: 1_700_000_000_000,
+            fingerprint: "AB:CD".into(),
+        }))
+    }
     async fn device_command(
         &self,
         request: Request<wire::DeviceCommandRequest>,
@@ -507,7 +535,42 @@ async fn real_tonic_tls_bearer_stream_and_fail_closed_errors() {
         .unwrap_err()
         .to_string()
         .contains("Missing"));
+    // The one RPC that carries a code of its own, over the same authenticated TLS.
+    let ask = |scope: wire::SetupScope| wire::MintSetupCodeRequest {
+        pin: "482913".into(),
+        scope: scope as i32,
+    };
+    let minted = gateway
+        .mint_setup_code(ask(wire::SetupScope::Lan))
+        .await
+        .unwrap();
+    assert_eq!(minted.code, "vfp_minted");
+    assert_eq!(minted.expires_at_ms, 1_700_000_000_000);
+    assert_eq!(minted.fingerprint, "AB:CD");
+    // And through the port the agent holds, which is what the screen actually calls.
+    assert_eq!(
+        GatewayPort::mint_setup_code(&gateway, ask(wire::SetupScope::Lan))
+            .await
+            .unwrap()
+            .code,
+        "vfp_minted"
+    );
+    // A refusal keeps its code, so the screen can say what to do about it, and loses the
+    // hub's words, which are not written for a screen.
+    use fambuddy_device::{adapters::linux::gateway::setup_refusal, domain::pairing::SetupFailure};
+    let scoped = gateway
+        .mint_setup_code(ask(wire::SetupScope::Relay))
+        .await
+        .unwrap_err();
+    assert!(!scoped.to_string().contains("PRIVATE"));
+    assert_eq!(setup_refusal(&scoped), SetupFailure::Unavailable);
     denied.store(true, Ordering::Release);
+    let locked = gateway
+        .mint_setup_code(ask(wire::SetupScope::Lan))
+        .await
+        .unwrap_err();
+    assert!(!locked.to_string().contains("PRIVATE"));
+    assert_eq!(setup_refusal(&locked), SetupFailure::Locked);
     let error = gateway
         .command(Command::Voices(wire::NoArguments {}))
         .await

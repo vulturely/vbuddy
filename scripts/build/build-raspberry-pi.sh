@@ -15,15 +15,23 @@ release_version=${VBUDDY_RELEASE_VERSION:-}
   echo 'Invalid VBUDDY_RELEASE_VERSION.' >&2
   exit 2
 }
+# A development Swavan's FamBuddy public key, so local builds accept its licenses.
+# Releases never carry one. See docs/licensing.md.
+dev_license_key=${VBUDDY_DEV_LICENSE_KEY:-}
+if [[ -n "$dev_license_key" && -n "$release_version" ]]; then
+  echo 'VBUDDY_DEV_LICENSE_KEY is for local builds; refusing it in a release.' >&2
+  exit 2
+fi
 state=clean
 if [[ -n "$(git status --porcelain --untracked-files=normal)" ]]; then state=dirty; fi
 # VBUDDY_BUILD_NETWORK=host works around Docker hosts whose default bridge network is broken.
 network=()
 if [[ -n "${VBUDDY_BUILD_NETWORK:-}" ]]; then network=(--network "$VBUDDY_BUILD_NETWORK"); fi
-docker buildx build "${network[@]}" --platform linux/arm64 \
+docker buildx build ${network[@]+"${network[@]}"} --platform linux/arm64 \
   --file devices/fambuddy/raspberry-pi/build/Dockerfile --target export \
   --build-arg "SOURCE_REVISION=$revision" --build-arg "SOURCE_STATE=$state" \
   --build-arg "RELEASE_VERSION=$release_version" \
+  --build-arg "DEV_LICENSE_KEY=$dev_license_key" \
   --build-arg "SOURCE_DATE_EPOCH=$epoch" --output "type=local,dest=$destination" .
 if command -v sha256sum >/dev/null; then
   (cd "$destination" && sha256sum --check SHA256SUMS)

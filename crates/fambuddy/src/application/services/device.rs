@@ -1,6 +1,6 @@
 use super::{
     contracts::*,
-    models::{ApprovalNotice, Device, NewTurn},
+    models::{ApprovalNotice, Device, NewExchange, NewTurn},
     reading::{Request, READ_DESTINATION},
     repository::Transaction,
     Hub,
@@ -21,10 +21,15 @@ impl Hub {
                 | DeviceCommand::Read { .. }
                 | DeviceCommand::Complete { .. }
                 | DeviceCommand::ReportVersions { .. }
+                | DeviceCommand::ReportScreen { .. }
+                | DeviceCommand::ReportEnrollment { .. }
+                | DeviceCommand::SubmitEnrollment { .. }
         );
         let mut repository = self.repository.lock().await;
         let transaction = repository.begin()?;
         let device = self.licensed_device(transaction.authenticate_device(token)?);
+        // A Sibling has no agent: nothing may speak, listen or report as one.
+        self.require_buddy()?;
         transaction.prune()?;
         let talk = transaction.active_talk(&device)?;
         let mut output = Output {
@@ -134,6 +139,48 @@ impl Hub {
                 transaction.store_updates(device.id, &updates)?;
                 output.settings = vec![self.settings(&transaction.device(device.id)?)];
             }
+            DeviceCommand::ReportEnrollment { id, stage, message } => {
+                let now = Utc::now().timestamp();
+                let current = device.enrollment.as_ref().ok_or(Error::Invalid)?;
+                transaction
+                    .store_enrollment(device.id, &current.report(id, stage, &message, now)?)?;
+                output.settings = vec![self.settings(&transaction.device(device.id)?)];
+            }
+            DeviceCommand::SubmitEnrollment { id, samples } => {
+                let now = Utc::now().timestamp();
+                let current = device.enrollment.as_ref().ok_or(Error::Invalid)?;
+                // Only the open request, while listening is still muted, with real voices.
+                if id != current.id
+                    || !current.open(now)
+                    || !device.muted
+                    || !crate::domain::enrollment::valid_samples(&samples)
+                {
+                    return Err(Error::Invalid);
+                }
+                let max = i64::try_from(crate::domain::enrollment::MAX_VOICES).unwrap_or(i64::MAX);
+                if transaction.speaker_count(device.id)? >= max {
+                    return Err(Error::VoicesFull);
+                }
+                let speaker = Uuid::new_v4();
+                transaction.insert_speaker(device.id, speaker, &samples)?;
+                transaction.store_voice_label(
+                    device.id,
+                    speaker,
+                    &asker::VoiceLabel::new(&current.name, current.role)?,
+                )?;
+                transaction.store_enrollment(device.id, &current.done(speaker))?;
+                output.settings = vec![self.settings(&transaction.device(device.id)?)];
+            }
+            DeviceCommand::ReportScreen {
+                request,
+                volume,
+                theme,
+                muted,
+            } => {
+                let screen = device.screen.report(request, volume, theme, muted)?;
+                transaction.store_screen(device.id, &screen)?;
+                output.settings = vec![self.settings(&transaction.device(device.id)?)];
+            }
             DeviceCommand::ActionSpoken { text } => {
                 if device.muted || talk.is_some() || !action_caption(&text) {
                     return Err(Error::Invalid);
@@ -186,7 +233,7 @@ struct Asked {
     session: Uuid,
 }
 
-/// Records what an enrolled voice asked aloud as a new turn: a question waiting for
+/// Records what a voice asked aloud as a new turn: a question waiting for
 /// approval, or a page read out whose text waits for approval as the answer. Returns the
 /// approval notice for the family server.
 fn ask_aloud(
@@ -199,7 +246,8 @@ fn ask_aloud(
     if device.muted || talk.is_some() {
         return Err(Error::Invalid);
     }
-    if !transaction.enrolled(device.id, asked.speaker)? {
+    // An unrecognized voice (nil) asks as a child; any other must be enrolled here.
+    if !asked.speaker.is_nil() && !transaction.enrolled(device.id, asked.speaker)? {
         return Err(Error::Forbidden);
     }
     let (revision, destination) = match request {
@@ -247,7 +295,7 @@ fn voice_label(
 }
 
 /// Checks a PIN entered on the device's screen, counting wrong guesses toward a lock.
-fn verify_screen_pin(
+pub(super) fn verify_screen_pin(
     transaction: &dyn Transaction,
     device: &Device,
     pin: &str,
@@ -275,7 +323,17 @@ fn claim_playback(
         return Err(Error::Forbidden);
     }
     let mut turn = transaction.load(device, claim.turn)?;
-    let effect = turn.claim_playback(&turn.scope().clone(), Utc::now())?;
+    let now = Utc::now();
+    // The approved answer is handed to the device now: it joins the speaker's conversation.
+    if let Some(exchange) = turn.exchange() {
+        transaction.store_exchange(NewExchange {
+            scope: turn.scope(),
+            exchange: &exchange,
+            away: turn.sent_away(),
+            at: now.timestamp_millis(),
+        })?;
+    }
+    let effect = turn.claim_playback(&turn.scope().clone(), now)?;
     transaction.save(&turn, None)?;
     Ok(Some(Playback {
         turn: effect.scope.turn,

@@ -4,7 +4,11 @@ use super::{
     models::*,
     repository::*,
 };
-use crate::domain::Error;
+use crate::domain::{
+    conversation::{self, Exchange},
+    policy::{Scope, Stage},
+    Error,
+};
 use chrono::Utc;
 use uuid::Uuid;
 
@@ -20,6 +24,7 @@ pub(in crate::application) fn insert_turn<R: TurnRepository + ?Sized>(
 pub(in crate::application) fn views<R: TurnRepository + ?Sized>(
     repository: &R,
     device: &Device,
+    viewer: Uuid,
 ) -> Result<Vec<View>, Error> {
     repository
         .turn_entries(device)?
@@ -27,22 +32,67 @@ pub(in crate::application) fn views<R: TurnRepository + ?Sized>(
         .map(|(id, destination)| {
             let turn = repository.load(device, id)?;
             let review = turn.review(turn.scope(), Utc::now()).ok();
+            let awaiting = turn.awaiting_question();
+            // Only the approving parent's device answers here, with the conversation so far;
+            // other parents see the question without it.
+            let answering = turn.stage() == Stage::AwaitingAnswer
+                && awaiting.is_some()
+                && repository.turn_actor(device.id, id)?.as_deref()
+                    == Some(viewer.to_string().as_str());
+            let history = if answering {
+                conversation(repository, turn.scope(), true)?
+            } else {
+                Vec::new()
+            };
+            let question = if turn.stage() == Stage::QuestionPending {
+                String::new()
+            } else {
+                turn.question().to_owned()
+            };
             Ok(View {
                 scope: turn.scope().clone(),
                 stage: turn.stage(),
                 text: review
                     .as_ref()
-                    .map(|r| r.text.to_owned())
-                    .or_else(|| turn.awaiting_question().map(str::to_owned))
-                    .unwrap_or_default(),
+                    .map(|r| r.text)
+                    .or(awaiting)
+                    .or_else(|| turn.approved_answer())
+                    .unwrap_or_default()
+                    .to_owned(),
                 review: review.map(|r| r.id),
                 expires_at: turn.expires_at(),
                 destination,
                 origin: turn.origin().clone(),
                 answered_by: turn.answered_by(),
+                question,
+                history,
             })
         })
         .collect()
+}
+/// The earlier exchanges of this turn's conversation that may be sent with it: the same
+/// device and known speaker, approved for the same destination revision, within the window
+/// and limits of `domain::conversation`. A request going `away` from the device gets only
+/// exchanges whose questions already went to that destination.
+pub(in crate::application) fn conversation<R: TurnRepository + ?Sized>(
+    repository: &R,
+    scope: &Scope,
+    away: bool,
+) -> Result<Vec<Exchange>, Error> {
+    let Some(speaker) = conversation::speaker(scope.speaker) else {
+        return Ok(Vec::new());
+    };
+    let since = Utc::now() - chrono::Duration::minutes(conversation::WINDOW_MINUTES);
+    Ok(conversation::bounded(repository.exchanges(
+        &ExchangeQuery {
+            device: scope.device,
+            speaker,
+            revision: scope.destination_revision,
+            away_only: away,
+            since: since.timestamp_millis(),
+            limit: conversation::MAX_EXCHANGES,
+        },
+    )?))
 }
 pub(in crate::application) fn configure<R: DeviceRepository + ?Sized>(
     repository: &R,

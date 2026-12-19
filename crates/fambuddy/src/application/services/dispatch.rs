@@ -1,5 +1,6 @@
 use super::{
     contracts::Output,
+    local_ai::LocalQuestion,
     models::ApprovalNotice,
     repository::Transaction,
     routing::{Job, Routed, Router},
@@ -7,6 +8,7 @@ use super::{
 };
 use crate::domain::{
     asker::AnswerSource,
+    conversation::Exchange,
     local_ai::Step,
     policy::{Effect, Stage},
     Error,
@@ -27,11 +29,20 @@ impl Hub {
     /// failed on-device answer to its next step (at most once to the cloud).
     pub(super) async fn dispatch(&self, token: &str, mut job: Job) -> Result<Output, Error> {
         loop {
+            // What went wrong at the provider, told to the parent once the turn is recorded.
+            let mut failure = None;
             let (effect, outcome) = match job {
-                Job::Cloud { effect, source } => {
-                    let outcome = match self.ask_cloud(token, &effect).await? {
+                Job::Cloud {
+                    effect,
+                    source,
+                    history,
+                } => {
+                    let outcome = match self.ask_cloud(token, &effect, &history).await? {
                         Ok(answer) => Outcome::Answer(answer, source),
-                        Err(_) => Outcome::CloudFailed,
+                        Err(error) => {
+                            failure = Some(error);
+                            Outcome::CloudFailed
+                        }
                     };
                     (effect, outcome)
                 }
@@ -39,9 +50,17 @@ impl Hub {
                     effect,
                     after,
                     task,
+                    history,
                 } => {
                     let outcome = match self
-                        .ask_local(effect.scope.device, &effect.text, task)
+                        .ask_local(
+                            effect.scope.device,
+                            LocalQuestion {
+                                text: &effect.text,
+                                task,
+                                history: &history,
+                            },
+                        )
                         .await
                     {
                         Some(answer) => Outcome::Answer(answer, AnswerSource::Local),
@@ -51,6 +70,10 @@ impl Hub {
                 }
             };
             let (output, next) = self.record(token, &effect, outcome).await?;
+            // The turn is cancelled and recorded; the parent then learns what went wrong.
+            if let Some(failure) = failure {
+                return Err(failure);
+            }
             match next {
                 Some(next) => job = next,
                 None => return Ok(output),
@@ -76,6 +99,7 @@ impl Hub {
         &self,
         token: &str,
         effect: &Effect,
+        history: &[Exchange],
     ) -> Result<Result<String, Error>, Error> {
         let config = {
             let mut repository = self.repository.lock().await;
@@ -94,6 +118,7 @@ impl Hub {
                     text: &effect.text,
                     turn: effect.scope.turn,
                     device: effect.scope.device,
+                    history,
                 },
             )
             .await)
@@ -131,6 +156,8 @@ impl Hub {
                     device: &device,
                     parent: transaction.parent(token)?.id,
                     local: false,
+                    // It was asked and could not answer.
+                    status: crate::domain::ai_status::LocalStatus::Ready,
                 };
                 // A parent's request goes on to the provider as it was approved.
                 let routed = if step == Step::Cloud {
@@ -149,7 +176,7 @@ impl Hub {
         }
         transaction.save(&turn, None)?;
         let output = Output {
-            turns: transaction.views(&device)?,
+            turns: transaction.views(&device, transaction.parent(token)?.id)?,
             ..Output::default()
         };
         transaction.commit()?;

@@ -16,7 +16,27 @@ Besides Wi-Fi and the theme (below), the screen has three controls and nothing e
 
 The screen mute and the volume are saved in `/var/lib/fambuddy-agent/screen.json` (the agent's systemd `StateDirectory`, mode 0700), so they survive restarts. Without a saved volume the Buddy plays at full volume.
 
-The browser can only ask for these through the token-protected loopback server: `POST /api/control` accepts `{"action":"mute"}`, `{"action":"unmute"}`, `{"action":"volume","level":0-100}` or `{"action":"theme","theme":"light"|"dark"}`, and `POST /api/wifi` accepts `{"action":"wifi_scan"}` or `{"action":"wifi_join","ssid":…,"password":…|null,"pin":…}`, as JSON (at most 512 bytes), with the display token and this page's own `Origin`. The server forwards it over the display socket, which still accepts requests only from the configured display UID and serves the agent nothing else to change. `GET /api/preview` returns the current live-view JPEG (at most 256 KiB) or `204` when nobody is watching.
+The browser can only ask for these through the token-protected loopback server: `POST /api/control` accepts `{"action":"mute"}`, `{"action":"unmute"}`, `{"action":"volume","level":0-100}` or `{"action":"theme","theme":"light"|"dark"}`, `POST /api/wifi` accepts `{"action":"wifi_scan"}` or `{"action":"wifi_join","ssid":…,"password":…|null,"pin":…}`, and `POST /api/pairing` accepts `{"action":"setup_code","kind":"lan"|"relay","pin":…}`, as JSON (at most 512 bytes), with the display token and this page's own `Origin`. Each surface accepts only its own requests. The server forwards it over the display socket, which still accepts requests only from the configured display UID and serves the agent nothing else to change. `GET /api/preview` returns the current live-view JPEG (at most 256 KiB) or `204` when nobody is watching.
+
+## Pairing a phone from the screen
+
+"Pair a phone" shows a QR a parent scans with the FamBuddy app, so setting up a Buddy needs no terminal. Both codes the hub can mint are offered: **At home** redeems on the home network, **Away from home** goes through the family server and needs a license with Remote access.
+
+It needs the same **screen PIN** as Wi-Fi, for the same reasons: it is the Buddy's only proof that a grown-up is standing there, and it already has the lockout. Without a PIN set the panel only says to set one. The PIN is a presence gate, not the setup authentication — what authenticates the setup is the high-entropy code inside the QR.
+
+What the QR carries is a versioned envelope, `vfq1.` followed by URL-safe base64 of `{kind, code, host?, port?, fingerprint?}`: the one-use code, and for a home-network code the address (`<hostname>.local`, port 5443) and the SHA-256 fingerprint of the hub's certificate, which the app would otherwise ask a parent to read out of `openssl` by hand. Where the device cannot say what it is called, the QR carries no address and the app discovers or is told one; a wrong address would be worse than none. An away-from-home code carries neither, because it binds the device and the relay origin itself.
+
+The code is never in the screen's own memory. The agent mints it, renders it as a 1-bit PNG (one pixel per QR module, scaled by the stylesheet with `image-rendering: pixelated`), and drops it; the loopback reply is the image itself, which is also why it is a PNG and not an SVG in a `data:` URL — the screen's `Content-Security-Policy` allows `blob:` and not `data:`. A refusal comes back as `409` with one reason: `pin`, `locked`, `clock` (the clock is still being corrected, or the hub could not be reached — both answered by waiting), `unavailable`, `payload` or `failed`. A code works once and lasts two minutes on the home network, or ten away from it; asking for a new one replaces the old.
+
+Minting a relay code mutes listening, in the same transaction that mints it, because a relay enrollment is only accepted while the device is muted. A parent turns listening back on from the app afterwards.
+
+## Being found on the network
+
+The installer writes `/etc/avahi/services/fambuddy.service`, so `avahi-daemon` advertises `_fambuddy._tcp` on port 5443 and the parent app can find the Buddy without being told an address. The record carries a protocol version (`v=1`) and nothing else: no family or device id, no certificate fingerprint and no setup code, because anyone on the network can read a mDNS announcement. Discovery may fill in an address; it authenticates nothing. The service is published for IPv4 only, like the daemon itself (see the Avahi note in `fambuddy-architecture.md`), and an upgrade writes it on devices installed before it existed.
+
+## Changing the screen from the parent app
+
+Parents can change the screen's volume and theme, and clear a mute made at the screen, from the FamBuddy app (`configure_screen`). The hub keeps the change until the agent applies it: about every 2 seconds the agent looks for a waiting change, applies it exactly like a tap on the screen (so a parent's mute, set with listening, is never lifted this way), and reports the screen back (`report_screen`) naming the change. The agent also reports whenever the screen differs from what the hub last recorded, at start and after a tap, so the app shows the screen as it is. A newer change replaces one still waiting; the device applies only the latest. Wi-Fi still needs the screen and its PIN.
 
 ## Wi-Fi from the screen
 

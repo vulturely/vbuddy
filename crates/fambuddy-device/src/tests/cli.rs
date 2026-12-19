@@ -55,6 +55,8 @@ fn native_dispatch_rejects_invalid_inputs_before_network_hardware_or_privileged_
         vec!["agent", "--config", "/missing/config"],
         vec!["capture", "--config", "/missing/config"],
         vec!["enroll", "--config", "/missing/config"],
+        vec!["listen-test", "--config", "/missing/config"],
+        vec!["listen-test", "--seconds", "soon"],
         vec!["display", "--port", "invalid"],
         vec!["tcp-probe", "--address", "invalid", "--port", "1"],
         vec!["tcp-probe", "--address", "127.0.0.1", "--port", "invalid"],
@@ -191,6 +193,7 @@ impl CommandServices for Recorder {
             5 => Output::Upgrade(crate::domain::deployment::UpgradeOutcome {
                 message: "Upgraded.".into(),
                 backup: "/backup".into(),
+                devices: vec![],
             }),
             _ => Output::Lines(vec!["first".into(), "second".into()]),
         })
@@ -206,6 +209,10 @@ fn every_command_dispatches_typed_inputs_and_preserves_media_and_path_options() 
         (vec!["agent", "--config", "agent.json"], "Agent"),
         (vec!["capture", "--config", "capture.json"], "enroll: false"),
         (vec!["enroll", "--config", "capture.json"], "enroll: true"),
+        (
+            vec!["listen-test", "--config", "capture.json", "--seconds", "20"],
+            "seconds: 20",
+        ),
         (
             vec![
                 "display",
@@ -369,7 +376,7 @@ fn every_command_dispatches_typed_inputs_and_preserves_media_and_path_options() 
         );
     }
     let calls = service.calls.borrow();
-    if let Command::Provision { inputs, .. } = &calls[8] {
+    if let Command::Provision { inputs, .. } = &calls[9] {
         assert_eq!(inputs.media.camera_device.as_deref(), Some("/dev/video1"));
         assert_eq!(
             inputs.media.turn_urls.as_ref().unwrap(),
@@ -617,6 +624,8 @@ fn one_command_installer_and_screen_options_parse_into_typed_commands() {
             "fc00::/64",
         ],
         vec!["install-system", "--no-screen", "--auto"],
+        vec!["install-system", "--auto", "--enable-listening"],
+        vec!["install-system", "--auto", "--disable-listening"],
         vec!["screen", "--on"],
         vec!["screen", "--off"],
     ] {
@@ -644,11 +653,21 @@ fn one_command_installer_and_screen_options_parse_into_typed_commands() {
     assert_eq!(second.provision.lan, "10.0.0.0/24");
     assert_eq!(second.networks, ["10.0.0.0/24", "fc00::/64"]);
     assert_eq!(auto(2).screen, ScreenChoice::Off);
-    assert!(matches!(calls[3], Command::Screen { enable: true }));
-    assert!(matches!(calls[4], Command::Screen { enable: false }));
+    assert_eq!(first.listening, None);
+    assert_eq!(auto(3).listening, Some(true));
+    assert_eq!(auto(4).listening, Some(false));
+    assert!(matches!(calls[5], Command::Screen { enable: true }));
+    assert!(matches!(calls[6], Command::Screen { enable: false }));
     drop(calls);
     for args in [
         vec!["install-system", "--auto", "--screen", "--no-screen"],
+        vec![
+            "install-system",
+            "--auto",
+            "--enable-listening",
+            "--disable-listening",
+        ],
+        vec!["install-system", "--enable-listening"],
         vec![
             "install-system",
             "--app-origin",
@@ -671,5 +690,87 @@ fn one_command_installer_and_screen_options_parse_into_typed_commands() {
             "{args:?}"
         );
     }
-    assert_eq!(service.calls.borrow().len(), 5);
+    assert_eq!(service.calls.borrow().len(), 7);
+}
+
+#[test]
+fn the_role_parses_on_install_and_upgrade_and_anything_else_is_refused() {
+    use crate::domain::deployment::Role;
+    let service = Recorder {
+        calls: Default::default(),
+        reply: Default::default(),
+    };
+    for values in [
+        vec!["install-system", "--auto", "--role", "sibling"],
+        vec!["install-system", "--auto"],
+        vec![
+            "install-system",
+            "--role",
+            "sibling",
+            "--app-origin",
+            "https://parent.example",
+        ],
+        vec!["upgrade", "--role", "buddy"],
+    ] {
+        run_with(
+            arguments(&values),
+            &service,
+            &mut io::empty(),
+            &mut Vec::new(),
+        )
+        .unwrap();
+    }
+    let calls = service.calls.borrow();
+    let Command::AutoInstall(sibling) = &calls[0] else {
+        panic!("expected the one-command installer");
+    };
+    assert_eq!(sibling.provision.role, Some(Role::Sibling));
+    let Command::AutoInstall(unchosen) = &calls[1] else {
+        panic!("expected the one-command installer");
+    };
+    assert_eq!(unchosen.provision.role, None);
+    let Command::Provision { inputs, repo } = &calls[2] else {
+        panic!("expected the manual installer");
+    };
+    assert!(repo.is_some());
+    assert_eq!(inputs.role, Some(Role::Sibling));
+    let Command::Upgrade(upgrade) = &calls[3] else {
+        panic!("expected upgrade");
+    };
+    assert_eq!(upgrade.role, Some(Role::Buddy));
+    drop(calls);
+    for values in [
+        vec!["install-system", "--auto", "--role", "headless"],
+        vec!["install-system", "--auto", "--role", "Sibling"],
+        vec!["install-system", "--auto", "--role"],
+        vec![
+            "install-system",
+            "--auto",
+            "--role",
+            "sibling",
+            "--role",
+            "buddy",
+        ],
+        vec!["upgrade", "--role", "robot"],
+        // Provisioning alone never chooses the role.
+        vec![
+            "provision",
+            "--role",
+            "sibling",
+            "--app-origin",
+            "https://parent.example",
+        ],
+    ] {
+        assert!(
+            run_with(
+                arguments(&values),
+                &service,
+                &mut io::empty(),
+                &mut Vec::new()
+            )
+            .is_err(),
+            "{values:?}"
+        );
+    }
+    assert_eq!(service.calls.borrow().len(), 4);
 }

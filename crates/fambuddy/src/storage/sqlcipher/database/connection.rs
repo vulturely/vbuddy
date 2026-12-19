@@ -65,8 +65,29 @@ impl Store {
             ("license", "TEXT"),
             // The parent's AI mode (gateway.proto AiMode); 0 until one is chosen.
             ("ai_mode", "INTEGER NOT NULL DEFAULT 0"),
+            // The screen as the device last reported it (gateway.proto ScreenStatus), and
+            // a parent's change waiting for the device (JSON; NULL when none).
+            ("screen_reported", "INTEGER NOT NULL DEFAULT 0"),
+            ("screen_volume", "INTEGER NOT NULL DEFAULT 0"),
+            ("screen_theme", "INTEGER NOT NULL DEFAULT 0"),
+            ("screen_muted", "INTEGER NOT NULL DEFAULT 0"),
+            ("screen_request", "TEXT"),
+            // The parent's name for the Buddy (docs/buddy-mesh.md); empty until given.
+            ("name", "TEXT NOT NULL DEFAULT ''"),
+            // A parent's latest request to enroll a voice (JSON; NULL when none).
+            ("enrollment", "TEXT"),
         ] {
             add_column_if_missing(&db, "devices", column, definition)?;
+        }
+        for (column, definition) in [
+            // When the phone paired, and when its session was last renewed, which is when
+            // the app was last used. Milliseconds, and 0 in a database that paired the
+            // phone before the hub recorded either, where the age of the session is
+            // unknown rather than zero.
+            ("paired", "INTEGER NOT NULL DEFAULT 0"),
+            ("seen", "INTEGER NOT NULL DEFAULT 0"),
+        ] {
+            add_column_if_missing(&db, "phones", column, definition)?;
         }
         for (column, definition) in [
             ("label_name", "TEXT NOT NULL DEFAULT ''"),
@@ -74,6 +95,13 @@ impl Store {
         ] {
             // Parents' names for enrolled voices; unlabelled voices are children.
             add_column_if_missing(&db, "speakers", column, definition)?;
+        }
+        for (column, definition) in [
+            // Older rows match no destination revision and are never sent.
+            ("revision", "TEXT NOT NULL DEFAULT ''"),
+            ("away", "INTEGER NOT NULL DEFAULT 0"),
+        ] {
+            add_column_if_missing(&db, "conversation_exchanges", column, definition)?;
         }
         let video: bool = db.query_row(
             "SELECT EXISTS(SELECT 1 FROM pragma_table_info('talks') WHERE name='video')",

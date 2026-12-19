@@ -7,6 +7,10 @@ service FamBuddyGatewayService {
   rpc EnableRemote(EnableRemoteRequest) returns (EnableRemoteResponse);
   rpc DisableRemote(DisableRemoteRequest) returns (DisableRemoteResponse);
   rpc PairPhone(PairPhoneRequest) returns (PairPhoneResponse);
+  // A parent standing at the device's own screen asks for a one-use setup code, after
+  // the screen PIN. Device credential only. The code travels on this response alone and
+  // never on GatewayOutput, which is also a parent's response body and watch payload.
+  rpc MintSetupCode(MintSetupCodeRequest) returns (MintSetupCodeResponse);
   rpc ParentCommand(ParentCommandRequest) returns (ParentCommandResponse);
   rpc DeviceCommand(DeviceCommandRequest) returns (DeviceCommandResponse);
   rpc WatchParent(WatchParentRequest) returns (stream WatchParentResponse);
@@ -23,6 +27,34 @@ message PairPhoneResponse {
   string token = 1;
   string family = 2;
   string expires_at = 3;
+}
+
+// How a setup code is redeemed. The two are not interchangeable: a home-network code is
+// redeemed against this hub directly, while a relay code crosses the trust boundary and
+// needs the remote access feature and a corrected clock.
+enum SetupScope {
+  SETUP_SCOPE_UNSPECIFIED = 0;
+  // Redeemed by PairPhone on the home network.
+  SETUP_SCOPE_LAN = 1;
+  // Redeemed through the family server, on or off the home network.
+  SETUP_SCOPE_RELAY = 2;
+}
+
+message MintSetupCodeRequest {
+  // The parent screen PIN. It is a presence gate with the existing lockout, deciding who
+  // may cause a mint at the device; what authenticates the setup is the code itself.
+  string pin = 1;
+  SetupScope scope = 2;
+}
+
+message MintSetupCodeResponse {
+  string code = 1;
+  // Milliseconds since the epoch, not RFC 3339: the only reader is the device whose
+  // screen shows the code, comparing it against the same clock that minted it.
+  int64 expires_at_ms = 2;
+  // SHA-256 of the hub's leaf certificate, uppercase and colon-separated, for the
+  // home-network QR to carry. Empty where no certificate was configured.
+  string fingerprint = 3;
 }
 message ParentCommandRequest {
   oneof command {
@@ -50,10 +82,47 @@ message ParentCommandRequest {
     InstallLicense install_license = 22;
     ConfigureAiMode configure_ai_mode = 23;
     AskCloud ask_cloud = 24;
+    RemoveVoice remove_voice = 25;
+    ConfigureScreen configure_screen = 26;
+    // Homework written by the device's own on-device AI, returned in
+    // ParentCommandResponse.homework; never stored, spoken or shown on the device.
+    GenerateHomework generate_homework = 27;
+    RenameBuddy rename = 28;
+    // Asks the device to enroll a new voice now, with this name and role. Listening is
+    // muted; the device records three phrases and the request expires after two minutes.
+    EnrollVoice enroll_voice = 29;
+    // The family's live phone sessions, returned in ParentCommandResponse.output.phones.
+    NoArguments list_phones = 30;
+    // Ends one phone's session. A lost phone loses parent access without the rest of
+    // the family being signed out, which is what revoking every phone would do.
+    PhoneTarget revoke_phone = 31;
   }
 }
 message ParentCommandResponse {
   GatewayOutput output = 1;
+  // Set only for generate_homework.
+  HomeworkDraft homework = 2;
+}
+
+// Refused with FAILED_PRECONDITION when the device has no licensed, running
+// on-device AI, so the parent's app can use the cloud instead.
+message GenerateHomework {
+  string device = 1;
+  string subject = 2;
+  string topic = 3;
+  // What to cover, in the parent's words.
+  string context = 4;
+  string grade = 5;
+  // 1 to 10.
+  uint32 question_count = 6;
+}
+message HomeworkQuestion {
+  string question = 1;
+  string answer = 2;
+}
+message HomeworkDraft {
+  string title = 1;
+  repeated HomeworkQuestion questions = 2;
 }
 message DeviceCommandRequest {
   oneof command {
@@ -69,6 +138,11 @@ message DeviceCommandRequest {
     // A basic action the device did by voice without AI (the time, a timer, the
     // volume, a calculation): its spoken reply, shown to parents as a caption.
     ActionSpoken action_spoken = 10;
+    ReportScreen report_screen = 11;
+    // The device is recording a parent's enrollment request, or could not.
+    ReportEnrollment report_enrollment = 12;
+    // The voice recorded for a parent's enrollment request.
+    SubmitEnrollment submit_enrollment = 13;
   }
 }
 message DeviceCommandResponse {
@@ -136,6 +210,8 @@ message LicenseStatus {
   repeated string features = 3;
   // RFC 3339; empty without a license.
   string expires_at = 4;
+  // Signed by a development Swavan's key, which only local development builds trust.
+  bool development = 5;
 }
 
 // How a FamBuddy answers a parent's questions. A child's question (or an unlabelled
@@ -169,6 +245,56 @@ message LabelVoice {
   string speaker = 2;
   string name = 3;
   AskerRole role = 4;
+}
+
+// The parent's name for a Buddy: 1 to 40 characters with no control characters,
+// unique in the family whatever the case (ALREADY_EXISTS otherwise).
+message RenameBuddy {
+  string device = 1;
+  string name = 2;
+}
+
+// Forgets a voice enrolled on the device. Listening is muted until a parent enables it.
+message RemoveVoice {
+  string device = 1;
+  string speaker = 2;
+}
+
+message EnrollVoice {
+  string device = 1;
+  string name = 2;
+  AskerRole role = 3;
+}
+message ReportEnrollment {
+  string id = 1;
+  // RECORDING or FAILED.
+  EnrollmentStage stage = 2;
+  // Why it failed, in words for parents; empty otherwise.
+  string message = 3;
+}
+message SubmitEnrollment {
+  string id = 1;
+  // Three to eight speaker vectors of 128 values each.
+  repeated SpeakerSample samples = 2;
+}
+
+// A parent's request to enroll a voice, and how far it got.
+message VoiceEnrollment {
+  string id = 1;
+  EnrollmentStage stage = 2;
+  string message = 3;
+  string expires_at = 4;
+  // The new voice, once DONE.
+  string speaker = 5;
+}
+
+enum EnrollmentStage {
+  ENROLLMENT_STAGE_UNSPECIFIED = 0;
+  // Waiting for the device to start recording.
+  ENROLLMENT_STAGE_WAITING = 1;
+  ENROLLMENT_STAGE_RECORDING = 2;
+  ENROLLMENT_STAGE_DONE = 3;
+  ENROLLMENT_STAGE_FAILED = 4;
 }
 
 message VoiceLabel {
@@ -299,6 +425,8 @@ message ActionSpoken {
   string text = 1;
 }
 message SubmitQuestion {
+  // The enrolled voice that asked, or empty when the voice matched no enrolled voice
+  // clearly: the hub then treats the question as a child's.
   string speaker = 1;
   string turn = 2;
   string session = 3;
@@ -343,6 +471,27 @@ message GatewayOutput {
   repeated Caption captions = 10;
   // Parents only: who each enrolled voice belongs to.
   repeated VoiceLabel voice_labels = 11;
+  // Parents only, for list_phones: the family's live phone sessions.
+  repeated ParentPhone phones = 12;
+}
+message PhoneTarget {
+  string phone = 1;
+}
+
+// One live phone session of the family (docs/fambuddy-architecture.md). Away-from-home
+// endpoint grants are not sessions and are not listed here.
+message ParentPhone {
+  string id = 1;
+  string paired_at = 2;
+  // When the session was last renewed, which is the last time the app was used. Accurate
+  // to a renewal interval, a quarter of the idle window, and empty for a session paired
+  // before the hub recorded it.
+  string last_seen_at = 3;
+  // When the session lapses if the app is not used again.
+  string expires_at = 4;
+  // Set on the session making this request, so a parent is not offered their own phone
+  // as the one to revoke without knowing it is theirs.
+  bool current = 5;
 }
 message Caption {
   string device = 1;
@@ -376,6 +525,75 @@ message DeviceSettings {
   AiMode ai_mode = 13;
   // On-device AI can answer now: allowed by the hardware, licensed, and its model running.
   bool local_ai = 14;
+  // The device's screen and sound as it last reported, and a parent's change waiting for it.
+  ScreenStatus screen = 15;
+  // A Buddy, or a headless Sibling (no microphone, speaker, camera or screen), as installed.
+  BuddyRole role = 16;
+  // The parent's name for the Buddy; empty until one is given.
+  string name = 17;
+  // Why on-device AI can or cannot answer now; local_ai is true only when READY.
+  LocalAiStatus local_ai_status = 18;
+  // A parent's latest request to enroll a voice; absent when none was made.
+  VoiceEnrollment enrollment = 19;
+}
+
+enum LocalAiStatus {
+  LOCAL_AI_STATUS_UNSPECIFIED = 0;
+  // No on-device AI here: the hardware cannot run it, or it was not installed.
+  LOCAL_AI_STATUS_NONE = 1;
+  // Installed, but the license does not include On-device AI.
+  LOCAL_AI_STATUS_UNLICENSED = 2;
+  // Installed and licensed; the model is not answering yet.
+  LOCAL_AI_STATUS_STARTING = 3;
+  LOCAL_AI_STATUS_READY = 4;
+}
+
+enum BuddyRole {
+  BUDDY_ROLE_UNSPECIFIED = 0;
+  BUDDY_ROLE_BUDDY = 1;
+  BUDDY_ROLE_SIBLING = 2;
+}
+
+enum ScreenTheme {
+  // In a request: leave the theme as it is.
+  SCREEN_THEME_UNSPECIFIED = 0;
+  SCREEN_THEME_LIGHT = 1;
+  SCREEN_THEME_DARK = 2;
+}
+
+// A parent's change to the device's screen and sound, applied like a tap on the screen.
+// Unmuting clears a mute made at the screen; a parent's mute stays.
+message ConfigureScreen {
+  string device = 1;
+  optional uint32 volume = 2;
+  ScreenTheme theme = 3;
+  bool unmute = 4;
+}
+
+// A parent's change waiting until the device applies it and reports back.
+message ScreenRequest {
+  string id = 1;
+  optional uint32 volume = 2;
+  ScreenTheme theme = 3;
+  bool unmute = 4;
+}
+
+message ScreenStatus {
+  // False until the device first reports its screen.
+  bool reported = 1;
+  uint32 volume = 2;
+  ScreenTheme theme = 3;
+  // Muted at the screen (a parent's mute is DeviceSettings.muted).
+  bool muted = 4;
+  optional ScreenRequest request = 5;
+}
+
+// The device's screen now; `request` is the parent's change it just applied, if any.
+message ReportScreen {
+  string request = 1;
+  uint32 volume = 2;
+  ScreenTheme theme = 3;
+  bool muted = 4;
 }
 message TurnScope {
   string family = 1;
@@ -407,6 +625,19 @@ message TurnReview {
   string destination = 6;
   TurnOrigin origin = 7;
   AnswerSource answered_by = 8;
+  // The question an answer replies to; empty for a question still under review (its text
+  // is the question), a fixed reply and an announcement.
+  string question = 9;
+  // The conversation's earlier exchanges, oldest first: the same device and speaker,
+  // approved and spoken, at most 10 and 4000 characters from the last 30 minutes. Set
+  // only on a question waiting for a parent device's AI, which answers it with them.
+  repeated ConversationExchange history = 10;
+}
+
+// An approved question and the approved answer the FamBuddy spoke.
+message ConversationExchange {
+  string question = 1;
+  string answer = 2;
 }
 message Playback {
   string turn = 1;

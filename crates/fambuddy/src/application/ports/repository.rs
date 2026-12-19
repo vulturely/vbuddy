@@ -11,8 +11,16 @@ pub trait Repository: Send {
 
 pub trait IdentityRepository {
     fn parent(&self, token: &str) -> Result<Parent, Error>;
+    /// Moves a paired parent's idle timeout out to `expires`. Whether and when
+    /// to do so is `domain::session`'s decision, not the store's.
+    fn renew_parent(&self, parent: Uuid, expires: i64) -> Result<(), Error>;
     fn logout(&self, parent: Uuid) -> Result<(), Error>;
     fn parent_alive(&self, actor: &str, family: Uuid) -> Result<bool, Error>;
+    /// The family's live phone sessions, most recently used first.
+    fn phones(&self, family: Uuid) -> Result<Vec<PhoneSummary>, Error>;
+    /// Ends one phone's session. Refuses a session outside this family, so that a
+    /// guessed identifier cannot reach another household.
+    fn revoke_phone(&self, family: Uuid, phone: Uuid) -> Result<(), Error>;
 }
 
 pub trait DeviceRepository {
@@ -67,6 +75,22 @@ pub trait DeviceRepository {
         speaker: Uuid,
         label: &crate::domain::asker::VoiceLabel,
     ) -> Result<(), Error>;
+    /// The device's screen as last reported, and a parent's change waiting for it.
+    fn store_screen(
+        &self,
+        device: Uuid,
+        screen: &crate::domain::screen::Screen,
+    ) -> Result<(), Error>;
+    /// Forgets a voice enrolled on this device; any other speaker is refused.
+    fn remove_voice(&self, device: Uuid, speaker: Uuid) -> Result<(), Error>;
+    /// Stores a parent's enrollment request and how far it got.
+    fn store_enrollment(
+        &self,
+        device: Uuid,
+        enrollment: &crate::domain::enrollment::Enrollment,
+    ) -> Result<(), Error>;
+    /// Stores the parent's name for the device, already checked.
+    fn rename(&self, device: Uuid, name: &str) -> Result<(), Error>;
 }
 
 pub trait TurnRepository {
@@ -82,8 +106,9 @@ pub trait TurnRepository {
     }
     fn cancel(&self, turn: Uuid) -> Result<(), Error>;
     fn turn_entries(&self, device: &Device) -> Result<Vec<(Uuid, String)>, Error>;
-    fn views(&self, device: &Device) -> Result<Vec<View>, Error> {
-        super::policies::views(self, device)
+    /// What `viewer` sees of the device's open turns.
+    fn views(&self, device: &Device, viewer: Uuid) -> Result<Vec<View>, Error> {
+        super::policies::views(self, device, viewer)
     }
     fn approved_playback(&self, device: Uuid) -> Result<Option<PlaybackClaim>, Error>;
     fn active_playback(&self, device: Uuid) -> Result<Option<PlaybackClaim>, Error>;
@@ -91,6 +116,23 @@ pub trait TurnRepository {
     /// The parent who last approved this open turn.
     fn turn_actor(&self, device: Uuid, turn: Uuid) -> Result<Option<String>, Error>;
     fn complete(&self, device: Uuid, turn: Uuid) -> Result<(), Error>;
+    /// Keeps an approved exchange of a speaker's conversation on this device.
+    fn store_exchange(&self, record: NewExchange<'_>) -> Result<(), Error>;
+    /// Up to `query.limit` matching exchanges kept at or after `query.since`
+    /// (milliseconds), newest first.
+    fn exchanges(
+        &self,
+        query: &ExchangeQuery,
+    ) -> Result<Vec<crate::domain::conversation::Exchange>, Error>;
+    /// The conversation a turn may be sent with to the on-device AI (`away` false) or to an
+    /// AI away from the device (`away` true); see `domain::conversation`.
+    fn conversation(
+        &self,
+        scope: &crate::domain::policy::Scope,
+        away: bool,
+    ) -> Result<Vec<crate::domain::conversation::Exchange>, Error> {
+        super::policies::conversation(self, scope, away)
+    }
 }
 
 pub trait ProviderRepository {

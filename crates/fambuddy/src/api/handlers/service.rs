@@ -107,15 +107,40 @@ impl FamBuddyGatewayService for GatewayService {
             expires_at: paired.expires_at.to_rfc3339(),
         }))
     }
+    async fn mint_setup_code(
+        &self,
+        request: Request<wire::MintSetupCodeRequest>,
+    ) -> Result<Response<wire::MintSetupCodeResponse>, Status> {
+        super::pairing::mint(&self.0, request).await
+    }
     async fn parent_command(
         &self,
         request: Request<wire::ParentCommandRequest>,
     ) -> Result<Response<wire::ParentCommandResponse>, Status> {
+        use wire::parent_command_request::Command;
         let token = bearer(&request)?;
-        let command = request.into_inner().try_into()?;
-        let output = self.0.parent(&token, command).await?;
+        let mut request = request.into_inner();
+        if let Some(Command::GenerateHomework(value)) = request
+            .command
+            .take_if(|command| matches!(command, Command::GenerateHomework(_)))
+        {
+            let device = value
+                .device
+                .parse()
+                .map_err(|_| Status::invalid_argument("Invalid device."))?;
+            let draft = self
+                .0
+                .generate_homework(&token, device, value.into())
+                .await?;
+            return Ok(Response::new(wire::ParentCommandResponse {
+                output: None,
+                homework: Some(draft.into()),
+            }));
+        }
+        let output = self.0.parent(&token, request.try_into()?).await?;
         Ok(Response::new(wire::ParentCommandResponse {
             output: Some(output.try_into()?),
+            homework: None,
         }))
     }
     async fn device_command(

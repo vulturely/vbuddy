@@ -2,11 +2,14 @@ import type {
   BuddyViewModel,
   JoinResult,
   ScreenControl,
+  SetupKind,
+  SetupResult,
   Snapshot,
   Theme,
   WifiNetwork,
 } from "../domain/display";
 import { parseJoin, parseNetworks } from "./wifi";
+import { parseRefusal } from "./pairing";
 import type {
   DisplayRepository,
   VisibilitySource,
@@ -33,6 +36,8 @@ export class BuddyService {
   private snapshot: Snapshot | null = null;
   private previewUrl = "";
   private previewing = false;
+  /** The QR being shown, held only so it can be revoked when it goes away. */
+  private setupUrl = "";
 
   constructor(
     private readonly repository: DisplayRepository,
@@ -79,6 +84,33 @@ export class BuddyService {
     );
   }
 
+  /**
+   * Asks the Buddy for a setup code and hands back the QR to show.
+   *
+   * The code itself never arrives here: the agent renders it and sends an image, so
+   * nothing in the screen's own memory holds the secret.
+   */
+  async setupCode(kind: SetupKind, pin: string): Promise<SetupResult> {
+    this.requireToken();
+    const reply = await this.repository.pairing(this.token, {
+      action: "setup_code",
+      kind,
+      pin,
+    });
+    if ("refusal" in reply)
+      return { ok: false, reason: parseRefusal(reply.refusal) };
+    this.clearSetupCode();
+    this.setupUrl = this.urls.createObjectURL(reply.image);
+    return { ok: true, url: this.setupUrl, expiresAt: reply.expiresAt };
+  }
+
+  /** Forgets the QR, so a code stops being on the screen when the panel closes. */
+  clearSetupCode(): void {
+    if (!this.setupUrl) return;
+    this.urls.revokeObjectURL(this.setupUrl);
+    this.setupUrl = "";
+  }
+
   private requireToken(): void {
     if (!/^[a-f0-9]{64}$/i.test(this.token))
       throw new Error("Display unavailable");
@@ -116,6 +148,7 @@ export class BuddyService {
 
   stop(): void {
     this.running = false;
+    this.clearSetupCode();
     this.visibility.removeEventListener(
       "visibilitychange",
       this.visibilityChanged,

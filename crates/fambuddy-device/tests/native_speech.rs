@@ -181,7 +181,8 @@ fn speech_converts_clamps_and_streams_pcm_and_frees_every_success_and_error_path
         .into_iter()
         .flat_map(i16::to_le_bytes)
         .collect::<Vec<_>>();
-    for mode in ["success", "last"] {
+    // "done" is how libpiper ends every phrase: the last audio arrives with PIPER_DONE.
+    for mode in ["success", "last", "done"] {
         let mut pcm = Vec::new();
         fixture.synthesize("model", mode, &mut pcm).unwrap();
         assert_eq!(pcm, expected);

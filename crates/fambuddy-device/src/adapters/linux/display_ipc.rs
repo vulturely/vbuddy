@@ -7,6 +7,7 @@ use crate::{
     domain::{
         display::{DisplayOptions, ScreenControl, Snapshot, MAX_PREVIEW_BYTES, MAX_SNAPSHOT_BYTES},
         network::{JoinFailure, WifiJoin, WifiNetwork},
+        pairing::{SetupDisplay, SetupFailure, SetupKind, SetupRequest, MAX_IMAGE_BYTES},
     },
     Result,
 };
@@ -34,11 +35,15 @@ pub type DisplaySource = Arc<dyn DisplayPort>;
 /// A base64 frame plus JSON framing.
 const MAX_PREVIEW_RESPONSE: usize = MAX_PREVIEW_BYTES / 3 * 4 + 1024;
 const MAX_NETWORKS_RESPONSE: usize = 16 * 1024;
+/// A base64 QR plus JSON framing.
+const MAX_SETUP_RESPONSE: usize = MAX_IMAGE_BYTES / 3 * 4 + 1024;
 const READ_WAIT: Duration = Duration::from_millis(500);
 /// Scanning asks the radio to look around.
 const SCAN_WAIT: Duration = Duration::from_secs(15);
 /// Joining waits for the network manager to connect (it gives up after 45 s).
 const JOIN_WAIT: Duration = Duration::from_secs(50);
+/// Minting waits for the hub's reply, which the gateway call gives up on after 5 s.
+const MINT_WAIT: Duration = Duration::from_secs(8);
 pub struct DisplayServer {
     stop: Arc<AtomicBool>,
     thread: Option<thread::JoinHandle<()>>,
@@ -140,6 +145,7 @@ pub enum Request {
     Control(ScreenControl),
     WifiScan,
     WifiJoin(WifiJoin),
+    SetupCode(SetupRequest),
 }
 impl Request {
     pub fn parse(line: &[u8]) -> Result<Self> {
@@ -170,6 +176,18 @@ impl Request {
                     password,
                     text("pin").ok_or("Invalid PIN")?,
                 )?)
+            }
+            (Some("setup_code"), 3) => {
+                let text = |key: &str| object.get(key).and_then(|v| v.as_str());
+                let kind = match text("kind") {
+                    Some("lan") => SetupKind::Lan,
+                    Some("relay") => SetupKind::Relay,
+                    _ => return Err("Unknown setup kind".into()),
+                };
+                Self::SetupCode(
+                    SetupRequest::new(text("pin").ok_or("Invalid PIN")?, kind)
+                        .map_err(|_| "Invalid PIN")?,
+                )
             }
             (Some("volume"), 2) => {
                 let level = object
@@ -203,12 +221,20 @@ impl Request {
                 "pin": join.pin,
             })
             .to_string(),
+            Self::SetupCode(request) => serde_json::json!({
+                "action": "setup_code",
+                "kind": request.kind(),
+                "pin": request.pin(),
+            })
+            .to_string(),
         }
     }
     fn wait(&self) -> Duration {
         match self {
             Self::WifiScan => SCAN_WAIT,
             Self::WifiJoin(_) => JOIN_WAIT,
+            // A mint is a round trip to the hub, which may be reconnecting.
+            Self::SetupCode(_) => MINT_WAIT,
             _ => READ_WAIT,
         }
     }
@@ -261,6 +287,19 @@ pub fn serve(mut stream: UnixStream, uid: u32, source: &DisplaySource) -> Result
                 Err(reason) => serde_json::json!({ "ok": false, "reason": reason }),
             })?,
             1024,
+        ),
+        Request::SetupCode(request) => (
+            serde_json::to_vec(&match source.setup_code(request) {
+                // Base64 because this socket speaks one JSON line, as the preview frame
+                // already does; the viewer hands the bytes themselves to the screen.
+                Ok(shown) => serde_json::json!({
+                    "ok": true,
+                    "qr": STANDARD.encode(&shown.image),
+                    "expires_at": shown.expires_at,
+                }),
+                Err(reason) => serde_json::json!({ "ok": false, "reason": reason }),
+            })?,
+            MAX_SETUP_RESPONSE,
         ),
     };
     body.push(b'\n');
@@ -340,6 +379,37 @@ pub fn wifi_scan(path: &Path) -> Result<Vec<WifiNetwork>> {
     let reply: Networks =
         serde_json::from_slice(&exchange(path, &Request::WifiScan, MAX_NETWORKS_RESPONSE)?)?;
     Ok(reply.networks)
+}
+/// Asks for a setup code; the inner result says why the Buddy would not give one.
+pub fn setup_code(
+    path: &Path,
+    request: SetupRequest,
+) -> Result<std::result::Result<SetupDisplay, SetupFailure>> {
+    #[derive(serde::Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Reply {
+        ok: bool,
+        reason: Option<SetupFailure>,
+        qr: Option<String>,
+        expires_at: Option<i64>,
+    }
+    let reply: Reply = serde_json::from_slice(&exchange(
+        path,
+        &Request::SetupCode(request),
+        MAX_SETUP_RESPONSE,
+    )?)?;
+    match (reply.ok, reply.reason, reply.qr, reply.expires_at) {
+        (true, None, Some(qr), Some(expires_at)) => {
+            let image = STANDARD.decode(qr)?;
+            // The screen renders this as an image, so it has to be one.
+            if image.len() > MAX_IMAGE_BYTES || !image.starts_with(&[0x89, b'P', b'N', b'G']) {
+                return Err("Invalid setup QR".into());
+            }
+            Ok(Ok(SetupDisplay { image, expires_at }))
+        }
+        (false, Some(reason), None, None) => Ok(Err(reason)),
+        _ => Err("Invalid setup reply".into()),
+    }
 }
 /// Joins a network; the inner result says why the Buddy did not join.
 pub fn wifi_join(path: &Path, join: WifiJoin) -> Result<std::result::Result<(), JoinFailure>> {

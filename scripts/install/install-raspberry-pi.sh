@@ -6,7 +6,7 @@
 set -euo pipefail
 if (($# < 2)) || [[ "$1" == --help ]]; then
   echo 'Usage: install-raspberry-pi.sh install|upgrade latest|vVERSION|/path/to/local-build [/path/to/native-bundle (ignored)] [options]'
-  echo 'Prefer: curl -fsSL https://github.com/swavan/vbuddy/releases/latest/download/fambuddy-pi.sh | sudo bash -s -- [options]'
+  echo 'Prefer: curl -fsSL https://github.com/vulturely/vbuddy/releases/latest/download/fambuddy-pi.sh | sudo bash -s -- [options]'
   exit 2
 fi
 mode=$1 version=$2
@@ -32,7 +32,7 @@ if [[ -d "$version" && -f "$version/fambuddy-pi.sh" ]]; then
 elif [[ -n "$here" && -f "$here/fambuddy-pi.sh" ]]; then
   installer=$here/fambuddy-pi.sh
 else
-  base=https://github.com/swavan/vbuddy/releases
+  base=https://github.com/vulturely/vbuddy/releases
   if [[ "$version" =~ ^v ]]; then base+="/download/$version"; else base+=/latest/download; fi
   work=$(mktemp -d "${TMPDIR:-/var/tmp}/fambuddy-bootstrap.XXXXXX")
   trap 'rm -rf -- "$work"' EXIT

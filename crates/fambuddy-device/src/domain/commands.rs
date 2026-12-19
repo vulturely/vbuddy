@@ -18,6 +18,11 @@ pub enum Command {
         config: PathBuf,
         enroll: bool,
     },
+    /// What the listener makes of real speech for `seconds` (`listen-test`).
+    ListenTest {
+        config: PathBuf,
+        seconds: u64,
+    },
     Display(ViewerOptions),
     Synthesize {
         model: PathBuf,

@@ -1,6 +1,33 @@
 use super::*;
 use std::os::unix::fs::PermissionsExt;
 
+/// Runs `action`, retrying only while Linux calls the stub "Text file busy".
+///
+/// `execve` fails with `ETXTBSY` while any process holds a write handle to the file.
+/// Writing a stub opens one, and a `Command::spawn` on another test thread can fork
+/// inside that window: the fork inherits the handle and drops it only when it execs,
+/// so a stub run fails although the stub is complete. The kernel clears it within
+/// microseconds. Every other outcome, including a refusal a test is asserting, is
+/// returned untouched.
+fn settled<T>(action: impl Fn() -> crate::Result<T>) -> crate::Result<T> {
+    let deadline = Instant::now() + Duration::from_secs(2);
+    loop {
+        let result = action();
+        if !busy(&result) || Instant::now() >= deadline {
+            return result;
+        }
+        std::thread::sleep(Duration::from_millis(1));
+    }
+}
+
+fn busy<T>(result: &crate::Result<T>) -> bool {
+    result.as_ref().err().is_some_and(|error| {
+        error
+            .downcast_ref::<std::io::Error>()
+            .is_some_and(|error| error.kind() == std::io::ErrorKind::ExecutableFileBusy)
+    })
+}
+
 fn fake(dir: &std::path::Path, script: &str) -> Nmcli {
     let program = dir.join("nmcli");
     std::fs::write(&program, format!("#!/bin/sh\n{script}\n")).unwrap();
@@ -62,16 +89,16 @@ esac"#,
     );
     let nmcli = fake(dir.path(), &script);
     assert_eq!(
-        nmcli.status().unwrap(),
+        settled(|| nmcli.status()).unwrap(),
         NetworkStatus {
             ssid: "Home".into(),
             internet: Internet::Full
         }
     );
-    assert_eq!(nmcli.scan().unwrap()[0].ssid, "Home");
-    nmcli.join("Home", Some("correct horse")).unwrap();
-    nmcli.join("Cafe", None).unwrap();
-    assert!(nmcli.join("-bad", Some("password")).is_err());
+    assert_eq!(settled(|| nmcli.scan()).unwrap()[0].ssid, "Home");
+    settled(|| nmcli.join("Home", Some("correct horse"))).unwrap();
+    settled(|| nmcli.join("Cafe", None)).unwrap();
+    assert!(settled(|| nmcli.join("-bad", Some("password"))).is_err());
     let arguments = std::fs::read_to_string(&log).unwrap();
     assert!(arguments.contains("--wait 30 --ask device wifi connect Home"));
     assert!(arguments.contains("device wifi connect Cafe"));
@@ -85,7 +112,8 @@ esac"#,
 #[test]
 fn refusals_missing_programs_and_hangs_are_errors() {
     let dir = tempfile::tempdir().unwrap();
-    assert!(fake(dir.path(), "exit 4").status().is_err());
+    let refused = fake(dir.path(), "exit 4");
+    assert!(settled(|| refused.status()).is_err());
     assert!(Nmcli {
         program: dir.path().join("absent")
     }
@@ -93,11 +121,11 @@ fn refusals_missing_programs_and_hangs_are_errors() {
     .is_err());
     let slow = fake(dir.path(), "sleep 60");
     let started = Instant::now();
-    assert!(slow.run(&["x"], None, Duration::from_millis(200)).is_err());
+    assert!(settled(|| slow.run(&["x"], None, Duration::from_millis(200))).is_err());
     assert!(started.elapsed() < Duration::from_secs(5));
     let empty = fake(dir.path(), "true");
     assert_eq!(
-        empty.status().unwrap(),
+        settled(|| empty.status()).unwrap(),
         NetworkStatus {
             ssid: String::new(),
             internet: Internet::Unknown
@@ -115,7 +143,7 @@ fn a_network_name_the_screen_refuses_is_shown_as_none() {
     );
     // The snapshot would not decode with this name, and the screen would go offline.
     assert_eq!(
-        odd.status().unwrap(),
+        settled(|| odd.status()).unwrap(),
         NetworkStatus {
             ssid: String::new(),
             internet: Internet::Full

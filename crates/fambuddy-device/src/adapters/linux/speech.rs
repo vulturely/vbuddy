@@ -96,10 +96,15 @@ pub fn synthesize_library(
         let mut emitted = 0usize;
         loop {
             let mut chunk: AudioChunk = std::mem::zeroed();
-            match next(voice.pointer, &mut chunk) {
-                1 => return Ok(()),
-                0 => {}
+            // libpiper returns PIPER_DONE (1) with the final chunk still in it, so a
+            // one-sentence phrase arrives entirely in the "done" call.
+            let done = match next(voice.pointer, &mut chunk) {
+                1 => true,
+                0 => false,
                 _ => return Err("Offline synthesis failed".into()),
+            };
+            if done && chunk.num_samples == 0 {
+                return Ok(());
             }
             if chunk.sample_rate != 22050
                 || chunk.num_samples > 22050 * 30
@@ -123,7 +128,7 @@ pub fn synthesize_library(
                 )?;
             }
             output.flush()?;
-            if chunk.is_last {
+            if done || chunk.is_last {
                 return Ok(());
             }
         }

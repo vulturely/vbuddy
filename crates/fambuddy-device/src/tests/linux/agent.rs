@@ -12,6 +12,9 @@ struct Gateway {
     fail: bool,
 }
 impl GatewayPort for Gateway {
+    fn mint_setup_code(&self, _: wire::MintSetupCodeRequest) -> Reply<wire::MintSetupCodeResponse> {
+        Box::pin(async { Err("unused".into()) })
+    }
     fn command(&self, command: Command) -> Reply<wire::GatewayOutput> {
         let voices = matches!(command, Command::Voices(_));
         self.commands.lock().unwrap().push(command);

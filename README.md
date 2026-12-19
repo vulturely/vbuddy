@@ -58,11 +58,11 @@ bash scripts/build/build-raspberry-pi.sh
 On the Pi (64-bit Raspberry Pi OS Bookworm or newer), one command installs FamBuddy, or upgrades the one already there:
 
 ```sh
-curl -fsSL https://github.com/swavan/vbuddy/releases/latest/download/fambuddy-pi.sh \
+curl -fsSL https://github.com/vulturely/vbuddy/releases/latest/download/fambuddy-pi.sh \
   | sudo bash -s -- --app-origin "<PARENT_APP_ORIGIN>"
 ```
 
-Set `<PARENT_APP_ORIGIN>` to your parent application’s HTTPS origin (an upgrade keeps the installed one, so `| sudo bash` is enough; mute Buddy first). The script checks the board and OS, downloads and verifies the release (which includes the native Vosk/Piper libraries), and hands over to the Rust installer. Rust detects the LAN and hostname, installs or upgrades, and chooses the speaker, microphone, camera, kiosk screen (a connected display and at least 1 GB RAM), Wi-Fi from the screen (NetworkManager) and whether on-device AI is allowed (4 GB RAM), then prints what is on or off and why. Upgrades keep your settings unless you pass `--redetect`; `--screen` / `--no-screen` override the screen.
+Set `<PARENT_APP_ORIGIN>` to your parent application’s HTTPS origin (an upgrade keeps the installed one, so `| sudo bash` is enough). The script checks the board and OS, downloads and verifies the release (which includes the native Vosk/Piper libraries), and hands over to the Rust installer. Rust detects the LAN and hostname, installs or upgrades, and chooses the speaker, microphone, camera, kiosk screen (a connected display and at least 1 GB RAM), Wi-Fi from the screen (NetworkManager) and whether on-device AI is allowed (4 GB RAM), then prints what is on or off and why. Upgrades keep your settings unless you pass `--redetect`; `--screen` / `--no-screen` override the screen.
 
 | Board | Gets |
 | --- | --- |
@@ -94,3 +94,7 @@ The Rust coverage gate reads LLVM JSON and the committed scope in `crates/fambud
 Follow [AI rules](AGENTS.md), the [coding guide](docs/coding-guide.md), [architecture](docs/fambuddy-architecture.md) and [import provenance](IMPORT.md). Keep credentials, models, generated files and build artifacts out of commits. Vulture owns shared cloud contracts and crypto; snapshot updates require exact provenance and compatibility review.
 
 The self-hosted Linux runner also needs `ffmpeg`, `alsa-utils` (`arecord`/`aplay`) and `libopus0` for native codec/ALSA-null integration tests. CI installs missing packages through `scripts/setup/setup-native-linux.sh` on Debian/Ubuntu, using root or noninteractive sudo. Administrators can preinstall them when runner sudo is unavailable. These tests use synthetic input and the null audio device; they do not require a physical microphone or speaker.
+
+## License
+
+Copyright (C) 2026 the project authors. Licensed under the GNU General Public License v3.0 or later. See [LICENSE](LICENSE).

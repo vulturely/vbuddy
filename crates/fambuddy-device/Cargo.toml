@@ -2,7 +2,7 @@
 name = "fambuddy-device"
 version = "0.1.0"
 edition = "2021"
-license = "MIT"
+license.workspace = true
 description = "Portable Buddy device services and gated native platform hosts"
 
 [lints]
@@ -25,6 +25,8 @@ base64 = "0.22"
 url = "2"
 ipnet = "2"
 percent-encoding = "2"
+# Nayuki's QR encoder: one leaf dependency, no transitive ones, no unsafe.
+qrcodegen = "1.8"
 
 [target.'cfg(target_os = "linux")'.dependencies]
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "sync", "time", "signal", "process", "io-util"], optional = true }
@@ -33,7 +35,7 @@ libloading = { version = "0.8", optional = true }
 libc = { version = "0.2", optional = true }
 axum = { version = "0.7", optional = true }
 webrtc = { version = "0.14", optional = true }
-zip = { version = "2", default-features = false, features = ["deflate"], optional = true }
+zip = { version = "9.0.5", default-features = false, features = ["deflate"], optional = true }
 # Verifies the Ed25519 signature on signed releases (the root updater).
 ring = { version = "0.17", optional = true }
 

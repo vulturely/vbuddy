@@ -24,7 +24,13 @@ function setup(
   capability = token,
 ) {
   const service = new BuddyService(
-    { read, preview: vi.fn(), control: vi.fn(), wifi: vi.fn() },
+    {
+      read,
+      preview: vi.fn(),
+      control: vi.fn(),
+      wifi: vi.fn(),
+      pairing: vi.fn(),
+    },
     capability,
   );
   services.push(service);
@@ -216,7 +222,13 @@ describe("screen controls and the watched picture", () => {
   it("sends the three controls and refuses bad volumes or a missing capability", async () => {
     const control = vi.fn<DisplayRepository["control"]>().mockResolvedValue();
     const service = new BuddyService(
-      { read: vi.fn(), preview: vi.fn(), control, wifi: vi.fn() },
+      {
+        read: vi.fn(),
+        preview: vi.fn(),
+        control,
+        wifi: vi.fn(),
+        pairing: vi.fn(),
+      },
       token,
     );
     await service.mute();
@@ -230,7 +242,13 @@ describe("screen controls and the watched picture", () => {
     await expect(service.setVolume(101)).rejects.toThrow();
     await expect(service.setVolume(Number.NaN)).rejects.toThrow();
     const anonymous = new BuddyService(
-      { read: vi.fn(), preview: vi.fn(), control, wifi: vi.fn() },
+      {
+        read: vi.fn(),
+        preview: vi.fn(),
+        control,
+        wifi: vi.fn(),
+        pairing: vi.fn(),
+      },
       "",
     );
     await expect(anonymous.mute()).rejects.toThrow();
@@ -254,7 +272,7 @@ describe("screen controls and the watched picture", () => {
       revokeObjectURL: vi.fn(),
     };
     const service = new BuddyService(
-      { read, preview, control: vi.fn(), wifi: vi.fn() },
+      { read, preview, control: vi.fn(), wifi: vi.fn(), pairing: vi.fn() },
       token,
       document,
       urls,
@@ -291,6 +309,7 @@ describe("screen controls and the watched picture", () => {
         preview,
         control: vi.fn(),
         wifi: vi.fn(),
+        pairing: vi.fn(),
       },
       token,
       document,
@@ -317,7 +336,7 @@ describe("Wi-Fi and theme from the screen", () => {
       .mockResolvedValueOnce({ ok: false, reason: "pin" });
     const control = vi.fn<DisplayRepository["control"]>().mockResolvedValue();
     const service = new BuddyService(
-      { read: vi.fn(), preview: vi.fn(), control, wifi },
+      { read: vi.fn(), preview: vi.fn(), control, wifi, pairing: vi.fn() },
       token,
     );
     expect((await service.scanWifi())[0].ssid).toBe("Home");
@@ -340,7 +359,7 @@ describe("Wi-Fi and theme from the screen", () => {
       theme: "dark",
     });
     const anonymous = new BuddyService(
-      { read: vi.fn(), preview: vi.fn(), control, wifi },
+      { read: vi.fn(), preview: vi.fn(), control, wifi, pairing: vi.fn() },
       "",
     );
     await expect(anonymous.scanWifi()).rejects.toThrow();
@@ -361,5 +380,92 @@ describe("Wi-Fi and theme from the screen", () => {
     await settle();
     expect(updates.at(-1)?.state).toBe("offline");
     expect(updates.at(-1)?.theme).toBe("dark");
+  });
+});
+
+describe("a setup code shown at the screen", () => {
+  const image = () => new Blob([new Uint8Array([0x89, 0x50, 0x4e, 0x47])]);
+  function pairing(
+    reply: { image: Blob; expiresAt: number } | { refusal: unknown },
+    capability = token,
+  ) {
+    const urls = {
+      createObjectURL: vi.fn(() => "blob:qr"),
+      revokeObjectURL: vi.fn(),
+    };
+    const ask = vi.fn<DisplayRepository["pairing"]>().mockResolvedValue(reply);
+    const service = new BuddyService(
+      {
+        read: vi.fn<DisplayRepository["read"]>().mockResolvedValue(body),
+        preview: vi.fn(),
+        control: vi.fn(),
+        wifi: vi.fn(),
+        pairing: ask,
+      },
+      capability,
+      {
+        hidden: false,
+        addEventListener: vi.fn(),
+        removeEventListener: vi.fn(),
+      },
+      urls,
+    );
+    services.push(service);
+    return { service, ask, urls };
+  }
+
+  it("asks the agent and hands back a URL for the image, not the code", async () => {
+    const { service, ask, urls } = pairing({
+      image: image(),
+      expiresAt: 1_700_000_000_000,
+    });
+    expect(await service.setupCode("lan", "482913")).toEqual({
+      ok: true,
+      url: "blob:qr",
+      expiresAt: 1_700_000_000_000,
+    });
+    expect(ask).toHaveBeenCalledWith(token, {
+      action: "setup_code",
+      kind: "lan",
+      pin: "482913",
+    });
+    expect(urls.createObjectURL).toHaveBeenCalledTimes(1);
+  });
+
+  it("keeps only the newest code, and keeps none once the panel closes", async () => {
+    const { service, urls } = pairing({ image: image(), expiresAt: 1 });
+    await service.setupCode("lan", "482913");
+    await service.setupCode("relay", "482913");
+    expect(urls.revokeObjectURL).toHaveBeenCalledWith("blob:qr");
+    expect(urls.revokeObjectURL).toHaveBeenCalledTimes(1);
+    service.clearSetupCode();
+    expect(urls.revokeObjectURL).toHaveBeenCalledTimes(2);
+    // Nothing left to forget.
+    service.clearSetupCode();
+    expect(urls.revokeObjectURL).toHaveBeenCalledTimes(2);
+  });
+
+  it("forgets the code when the screen stops", async () => {
+    const { service, urls } = pairing({ image: image(), expiresAt: 1 });
+    await service.setupCode("lan", "482913");
+    service.stop();
+    expect(urls.revokeObjectURL).toHaveBeenCalledWith("blob:qr");
+  });
+
+  it("passes a refusal through its own check", async () => {
+    const { service, urls } = pairing({ refusal: { reason: "locked" } });
+    expect(await service.setupCode("lan", "482913")).toEqual({
+      ok: false,
+      reason: "locked",
+    });
+    expect(urls.createObjectURL).not.toHaveBeenCalled();
+    const { service: nonsense } = pairing({ refusal: { reason: "nope" } });
+    await expect(nonsense.setupCode("lan", "482913")).rejects.toThrow();
+  });
+
+  it("asks for nothing without a display capability", async () => {
+    const { service, ask } = pairing({ image: image(), expiresAt: 1 }, "");
+    await expect(service.setupCode("lan", "482913")).rejects.toThrow();
+    expect(ask).not.toHaveBeenCalled();
   });
 });

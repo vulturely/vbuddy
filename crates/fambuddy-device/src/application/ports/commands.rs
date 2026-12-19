@@ -24,6 +24,7 @@ pub trait NativeCommandHost {
     ) -> Result<()>;
     fn capture(&self, config: &Configuration) -> Result<()>;
     fn enroll(&self, config: &Configuration) -> Result<Vec<Vec<f64>>>;
+    fn listen_test(&self, config: &Configuration, seconds: u64) -> Result<serde_json::Value>;
     fn display(&self, options: ViewerOptions) -> Result<()>;
     fn synthesize(
         &self,

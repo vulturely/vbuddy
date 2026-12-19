@@ -66,6 +66,12 @@ impl Expected {
         solve(words).map(Self)
     }
 
+    /// The exact result as an answer: a whole number or a short decimal; `None` for a
+    /// result that has no short exact decimal (such as 1/3).
+    pub fn written(self) -> Option<String> {
+        self.0.decimal(6)
+    }
+
     /// True unless the answer's final number differs from the exact result. Numbers in
     /// digits count before numbers in words; a decimal may round the result to the
     /// places it shows. An answer that states no number is not contradicted.

@@ -51,18 +51,22 @@ impl LocalHttpAi {
     }
 }
 
-/// One question, no history, no tools: the instructions and the question only.
+/// No tools: the instructions, the conversation's earlier exchanges and the question.
 fn body(prompt: &LocalPrompt<'_>) -> Value {
-    json!({
+    let mut messages = vec![json!({"role": "system", "content": prompt.system})];
+    messages.extend(super::http::messages(prompt.history, prompt.question));
+    let mut body = json!({
         "model": "fambuddy-local",
         "stream": false,
         "max_tokens": prompt.max_tokens,
         "temperature": 0.3,
-        "messages": [
-            {"role": "system", "content": prompt.system},
-            {"role": "user", "content": prompt.question}
-        ]
-    })
+        "messages": messages
+    });
+    // llama-server holds a structured reply to the schema with a grammar.
+    if let Some(schema) = prompt.format {
+        body["response_format"] = json!({"type": "json_object", "schema": schema});
+    }
+    body
 }
 
 #[async_trait]
@@ -155,7 +159,9 @@ mod tests {
         LocalPrompt {
             system: "Be kind.",
             question: "Why is the sky blue?",
+            history: &[],
             max_tokens: 200,
+            format: None,
         }
     }
 
@@ -197,6 +203,36 @@ mod tests {
         assert_eq!(body["messages"][0]["role"], "system");
         assert_eq!(body["messages"][0]["content"], "Be kind.");
         assert_eq!(body["messages"][1]["content"], "Why is the sky blue?");
+        assert!(body.get("response_format").is_none());
+        let schema = json!({"type": "object"});
+        assert_eq!(
+            super::body(&LocalPrompt {
+                format: Some(&schema),
+                ..prompt()
+            })["response_format"],
+            json!({"type": "json_object", "schema": {"type": "object"}})
+        );
+    }
+
+    #[test]
+    fn the_conversation_follows_the_instructions_and_precedes_the_question() {
+        let history = [crate::domain::conversation::Exchange {
+            question: "What is a rainbow?".into(),
+            answer: "Light split into colours.".into(),
+        }];
+        let body = super::body(&LocalPrompt {
+            history: &history,
+            ..prompt()
+        });
+        let roles: Vec<_> = body["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|m| m["role"].as_str().unwrap().to_owned())
+            .collect();
+        assert_eq!(roles, ["system", "user", "assistant", "user"]);
+        assert_eq!(body["messages"][2]["content"], "Light split into colours.");
+        assert_eq!(body["messages"][3]["content"], "Why is the sky blue?");
     }
 
     #[tokio::test]

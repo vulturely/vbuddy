@@ -135,6 +135,11 @@ impl AnswerSource {
             Self::Parent => 5,
         }
     }
+
+    /// An AI away from the device wrote it, so the question was sent there.
+    pub fn is_away(self) -> bool {
+        matches!(self, Self::Provider | Self::ParentDevice | Self::Cloud)
+    }
 }
 
 #[cfg(test)]

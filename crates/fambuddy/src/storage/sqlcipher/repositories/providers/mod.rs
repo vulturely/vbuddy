@@ -79,6 +79,11 @@ impl ProviderRepository for SqlCipherTransaction<'_> {
              AND stage IN ('QuestionPending','QuestionApproved','AwaitingAnswer','NeedsParent')",
             params![device.to_string()],
         )?;
+        // A new provider never receives what was asked of the previous one.
+        self.0.execute(
+            "DELETE FROM conversation_exchanges WHERE device=?1",
+            params![device.to_string()],
+        )?;
         Ok(())
     }
 }

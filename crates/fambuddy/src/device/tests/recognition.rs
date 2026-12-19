@@ -42,6 +42,11 @@ fn valid_local_speech_matches_enrollment_without_exporting_embedding() {
             ai_mode: Default::default(),
             local_ai: false,
             wake_word: "hey buddy".into(),
+            screen: Default::default(),
+            role: Default::default(),
+            name: String::new(),
+            local_ai_status: Default::default(),
+            enrollment: None,
         },
         now,
     );
@@ -108,6 +113,11 @@ fn invalid_speech_cancels_pending_wake_followup() {
             ai_mode: Default::default(),
             local_ai: false,
             wake_word: "hey buddy".into(),
+            screen: Default::default(),
+            role: Default::default(),
+            name: String::new(),
+            local_ai_status: Default::default(),
+            enrollment: None,
         },
         now,
     );

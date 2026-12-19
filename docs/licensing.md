@@ -43,13 +43,27 @@ The hub refuses licenses bound to a device key or a seat (SAP's `device_public_k
 
 ## The SAP key
 
-The hub trusts exactly one key: `SAP_FAMBUDDY_PUBLIC_KEY` in `crates/fambuddy/src/domain/license.rs`.
+The hub trusts one key, `SAP_FAMBUDDY_PUBLIC_KEY`, in `crates/fambuddy/src/domain/license.rs` (plus a development key in local builds only; see below).
 
 **Current key** (configured 2026-10-29): `8WNcEYHndhOHtwoiE4ge1bQG9mgo+SM7aYXx6SEoAj4=`. This is the Ed25519 public key (32 bytes, standard base64) of the SAP application "FamBuddy", audience `fambuddy`. The private key stays encrypted in SAP and never reaches vbuddy.
 
 SAP signs licenses with the application's id as the JWS key id (`kid`). The hub reads that id only to find the key. Trust comes from the pinned public key alone, so the application id does not need to be configured here.
 
 To rotate the key, paste the new public key into `SAP_FAMBUDDY_PUBLIC_KEY` and release that change. Licenses signed with the old key then read as `NONE`, so reissue them from SAP before the release. Tests never use this key: they sign with their own test key, which the hub accepts only in tests (`Hub::with_license_authority`, `#[cfg(test)]`).
+
+### Development licenses (local builds only)
+
+A development SAP has its own FamBuddy application and key, so its licenses read as `NONE` on a normal hub. To test licensed features against a development SAP, build the Pi archive with that application's public key:
+
+```sh
+VBUDDY_DEV_LICENSE_KEY='<development SAP FamBuddy public key>' bash scripts/build/build-raspberry-pi.sh
+```
+
+- The hub then also trusts that key (`DEVELOPMENT_PUBLIC_KEY`, compiled in from `FAMBUDDY_DEV_LICENSE_KEY`). The pinned SAP key is still tried first.
+- Licenses the development key signed show `development: true` in `DeviceSettings.license`, and the FamBuddy app labels them **Development license**.
+- A release never trusts a development key. `build-raspberry-pi.sh` refuses `VBUDDY_DEV_LICENSE_KEY` together with `VBUDDY_RELEASE_VERSION`, and the hub's `build.rs` refuses `FAMBUDDY_DEV_LICENSE_KEY` together with `FAMBUDDY_RELEASE_VERSION`. CI builds set neither key, so signed releases trust the pinned key alone.
+- `BUILD-INFO.txt` in the archive records `development_license_key=yes` or `no`.
+- The key must be a base64 Ed25519 public key (44 characters ending in `=`), or the build stops.
 
 The verifier is the vendored, unmodified SAP crate `vendor/swavan-license-protocol`. See `vendor/README.md` for its source commit.
 

@@ -8,6 +8,7 @@ use super::{
 };
 use crate::domain::{
     asker::AnswerSource,
+    conversation::Exchange,
     local_ai::{Request, Step, Task},
     policy::{self, Effect, Scope, Turn},
     Error,
@@ -27,11 +28,13 @@ pub(super) enum Job {
         effect: Effect,
         after: Step,
         task: Task,
+        history: Vec<Exchange>,
     },
     /// The provider configured for the device; its answer is recorded as `source`.
     Cloud {
         effect: Effect,
         source: AnswerSource,
+        history: Vec<Exchange>,
     },
 }
 
@@ -52,6 +55,8 @@ pub(super) struct Router<'a> {
     pub parent: Uuid,
     /// The on-device AI may answer now (`Hub::local_ready`).
     pub local: bool,
+    /// Why it may not, for a parent when no AI can answer (`Hub::local_status`).
+    pub status: crate::domain::ai_status::LocalStatus,
 }
 
 impl Router<'_> {
@@ -88,10 +93,17 @@ impl Router<'_> {
                 let after = self.request(turn)?.after_local();
                 // Decided from the question as asked, so a revision keeps its task.
                 let task = Task::of(turn.question());
+                // An exact calculation is checked alone; earlier talk cannot change it.
+                let history = if matches!(task, Task::Math(_)) {
+                    Vec::new()
+                } else {
+                    self.transaction.conversation(&scope, false)?
+                };
                 Routed::Dispatch(Job::Local {
                     effect: turn.claim_question(&scope, now)?,
                     after,
                     task,
+                    history,
                 })
             }
             Step::Cloud => match self.provider(&scope)? {
@@ -101,20 +113,33 @@ impl Router<'_> {
                     Routed::Waiting(None)
                 }
                 Some(_) => Routed::Dispatch(Job::Cloud {
+                    history: self.transaction.conversation(&scope, true)?,
                     effect: turn.claim_question(&scope, now)?,
                     source,
                 }),
-                None => return Err(Error::Provider),
+                None => return Err(self.no_ai(false)),
             },
             Step::NeedsParent => {
                 turn.needs_parent(&scope, now)?;
                 self.say_fixed_reply(turn)?;
                 Routed::Waiting(ApprovalNotice::pending(turn))
             }
-            Step::Unanswerable => return Err(Error::Provider),
+            Step::Unanswerable => {
+                let cloud = self.provider(&scope)?.is_some();
+                return Err(self.no_ai(cloud));
+            }
         };
         self.transaction.save(turn, Some(self.parent))?;
         Ok(routed)
+    }
+
+    /// Why no allowed AI can answer, for the parent.
+    fn no_ai(&self, cloud: bool) -> Error {
+        Error::NoAi(crate::domain::ai_status::NoAi {
+            local: self.status,
+            mode: self.device.ai_mode,
+            cloud,
+        })
     }
 
     /// The fixed reply, as a separate turn that is approved by the hub itself and spoken

@@ -20,7 +20,13 @@ it("composes the service lifecycle and removes private content on unmount", asyn
     }),
   );
   const service = new BuddyService(
-    { read, preview: vi.fn(), control: vi.fn(), wifi: vi.fn() },
+    {
+      read,
+      preview: vi.fn(),
+      control: vi.fn(),
+      wifi: vi.fn(),
+      pairing: vi.fn(),
+    },
     "a".repeat(64),
   );
   const { unmount, container } = render(App, { service });
@@ -54,7 +60,7 @@ it("passes the screen's controls to the service", async () => {
   );
   const control = vi.fn<DisplayRepository["control"]>().mockResolvedValue();
   const service = new BuddyService(
-    { read, preview: vi.fn(), control, wifi: vi.fn() },
+    { read, preview: vi.fn(), control, wifi: vi.fn(), pairing: vi.fn() },
     "a".repeat(64),
   );
   render(App, { service });
@@ -118,7 +124,7 @@ it("passes theme and Wi-Fi to the service", async () => {
     })
     .mockResolvedValueOnce({ ok: true });
   const service = new BuddyService(
-    { read, preview: vi.fn(), control, wifi },
+    { read, preview: vi.fn(), control, wifi, pairing: vi.fn() },
     "a".repeat(64),
   );
   render(App, { service });
@@ -143,5 +149,56 @@ it("passes theme and Wi-Fi to the service", async () => {
     password: null,
     pin: "1234",
   });
+  service.stop();
+});
+
+it("asks the Buddy for a setup code and lets the image go when the panel closes", async () => {
+  const read = vi.fn<DisplayRepository["read"]>().mockResolvedValue(
+    JSON.stringify({
+      version: 2,
+      state: "idle",
+      messages: [],
+      wake_word: "hey buddy",
+      volume: 40,
+      mute: "none",
+      camera: "off",
+      preview: false,
+      network: { ssid: "Home", internet: "full", pin_set: true },
+      theme: "light",
+    }),
+  );
+  const pairing = vi.fn<DisplayRepository["pairing"]>().mockResolvedValue({
+    image: new Blob([new Uint8Array([0x89, 0x50, 0x4e, 0x47])]),
+    expiresAt: 1_700_000_000_000,
+  });
+  const urls = {
+    createObjectURL: vi.fn(() => "blob:qr"),
+    revokeObjectURL: vi.fn(),
+  };
+  const service = new BuddyService(
+    { read, preview: vi.fn(), control: vi.fn(), wifi: vi.fn(), pairing },
+    "a".repeat(64),
+    document,
+    urls,
+  );
+  render(App, { service });
+  await fireEvent.click(
+    await screen.findByRole("button", { name: "Pair a phone" }),
+  );
+  for (const digit of "482913")
+    await fireEvent.click(screen.getByRole("button", { name: digit }));
+  await fireEvent.click(screen.getByRole("button", { name: "Show the code" }));
+  expect(
+    (
+      await screen.findByRole("img", { name: "Setup code to scan" })
+    ).getAttribute("src"),
+  ).toBe("blob:qr");
+  expect(pairing).toHaveBeenCalledWith("a".repeat(64), {
+    action: "setup_code",
+    kind: "lan",
+    pin: "482913",
+  });
+  await fireEvent.click(screen.getByRole("button", { name: "Done" }));
+  expect(urls.revokeObjectURL).toHaveBeenCalledWith("blob:qr");
   service.stop();
 });

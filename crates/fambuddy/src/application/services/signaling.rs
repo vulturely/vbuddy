@@ -75,6 +75,8 @@ impl Hub {
         offer: String,
         options: super::media::MediaOptions,
     ) -> Result<Uuid, Error> {
+        // No live talk or camera on a Sibling.
+        self.require_buddy()?;
         validate(&offer, options.video)?;
         options.validate(&self.media_urls)?;
         let session = Uuid::new_v4();

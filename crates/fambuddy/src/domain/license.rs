@@ -85,6 +85,8 @@ pub struct License {
     pub features: Vec<String>,
     /// When it ends; `None` for a license without an end, or without a license.
     pub expires_at: Option<DateTime<Utc>>,
+    /// Signed by a development Swavan's key, which only local builds trust.
+    pub development: bool,
 }
 impl License {
     /// No license installed (or none this hub can trust).
@@ -118,9 +120,16 @@ mod verification {
     /// licenses this key signed are accepted. See docs/licensing.md for rotation.
     pub const SAP_FAMBUDDY_PUBLIC_KEY: &str = "8WNcEYHndhOHtwoiE4ge1bQG9mgo+SM7aYXx6SEoAj4=";
 
-    /// The key the hub trusts for licenses: SAP's FamBuddy application.
+    /// A development SAP's FamBuddy key, compiled in only when a local build sets
+    /// `FAMBUDDY_DEV_LICENSE_KEY`. Release builds refuse it (`build.rs`), so a released
+    /// hub trusts the pinned key alone. See docs/licensing.md.
+    pub const DEVELOPMENT_PUBLIC_KEY: Option<&str> = option_env!("FAMBUDDY_DEV_LICENSE_KEY");
+
+    /// The keys the hub trusts for licenses: SAP's FamBuddy application, and in a local
+    /// development build a development SAP's.
     pub struct Authority {
         public_key: String,
+        development: Option<String>,
     }
     /// Only the key id is read before verification; it names SAP's application, and the
     /// pinned key alone decides trust.
@@ -132,33 +141,47 @@ mod verification {
         /// The pinned SAP FamBuddy application key.
         pub fn sap() -> Self {
             Self::new(SAP_FAMBUDDY_PUBLIC_KEY)
+                .with_development(DEVELOPMENT_PUBLIC_KEY.filter(|key| !key.is_empty()))
         }
         /// A base64 Ed25519 public key.
         pub fn new(public_key: &str) -> Self {
             Self {
                 public_key: public_key.to_owned(),
+                development: None,
             }
         }
-        /// The signed claims, when SAP's FamBuddy key signed this token. Licenses bound to
-        /// one device key or seat are refused: the hub cannot prove it holds that key.
-        fn claims(&self, token: &str) -> Option<LicenseClaims> {
+        /// Also trusts a development SAP's key; licenses it signed read as development.
+        pub fn with_development(mut self, public_key: Option<&str>) -> Self {
+            self.development = public_key.map(str::to_owned);
+            self
+        }
+        /// The signed claims, and whether the development key signed them, when a trusted
+        /// key signed this token. Licenses bound to one device key or seat are refused:
+        /// the hub cannot prove it holds that key.
+        fn claims(&self, token: &str) -> Option<(LicenseClaims, bool)> {
             let header = URL_SAFE_NO_PAD.decode(token.split('.').next()?).ok()?;
             let Header { kid } = serde_json::from_slice(&header).ok()?;
             // SAP signs with its application id as the key id. Whatever it says, the
-            // signature must verify with the pinned key.
-            let keys = BTreeMap::from([(kid, self.public_key.clone())]);
-            let claims: LicenseClaims =
-                verify_document(token, &keys, DocumentKind::License).ok()?;
-            (claims.device_public_key.is_none() && claims.seat.is_none()).then_some(claims)
+            // signature must verify with a trusted key; the pinned key is tried first.
+            let signed = |key: &String, development| {
+                let keys = BTreeMap::from([(kid.clone(), key.clone())]);
+                verify_document::<LicenseClaims>(token, &keys, DocumentKind::License)
+                    .ok()
+                    .map(|claims| (claims, development))
+            };
+            let (claims, development) = signed(&self.public_key, false)
+                .or_else(|| self.development.as_ref().and_then(|key| signed(key, true)))?;
+            (claims.device_public_key.is_none() && claims.seat.is_none())
+                .then_some((claims, development))
         }
     }
 
     /// Checks a license before it is installed: SAP's FamBuddy key, the `fambuddy`
     /// audience and not expired. Anything else is refused and never stored.
     pub fn verify(token: &str, authority: &Authority, now: i64) -> Result<License, Error> {
-        let claims = authority.claims(token).ok_or(Error::InvalidLicense)?;
+        let (claims, development) = authority.claims(token).ok_or(Error::InvalidLicense)?;
         if claims.validate_for_audience(AUDIENCE, now).is_ok() {
-            return Ok(view(&claims, LicenseState::Valid));
+            return Ok(view(&claims, LicenseState::Valid, development));
         }
         Err(if expired(&claims, now) {
             Error::ExpiredLicense
@@ -173,13 +196,13 @@ mod verification {
         if token.is_empty() {
             return License::none();
         }
-        let Some(claims) = authority.claims(token) else {
+        let Some((claims, development)) = authority.claims(token) else {
             return License::none();
         };
         if claims.validate_for_audience(AUDIENCE, now).is_ok() {
-            view(&claims, LicenseState::Valid)
+            view(&claims, LicenseState::Valid, development)
         } else if expired(&claims, now) {
-            view(&claims, LicenseState::Expired)
+            view(&claims, LicenseState::Expired, development)
         } else {
             License::none()
         }
@@ -192,7 +215,7 @@ mod verification {
         })
     }
 
-    fn view(claims: &LicenseClaims, state: LicenseState) -> License {
+    fn view(claims: &LicenseClaims, state: LicenseState, development: bool) -> License {
         License {
             state,
             edition: claims.edition.clone(),
@@ -206,6 +229,7 @@ mod verification {
                 _ => Vec::new(),
             },
             expires_at: claims.exp.and_then(|end| DateTime::from_timestamp(end, 0)),
+            development,
         }
     }
 }
@@ -375,6 +399,38 @@ mod tests {
             Err(Error::InvalidLicense)
         ));
         assert_eq!(status(&token, &Authority::sap(), now()), License::none());
+        // Tests and release builds trust no development key (an empty one counts as none).
+        assert_eq!(DEVELOPMENT_PUBLIC_KEY.filter(|key| !key.is_empty()), None);
+    }
+
+    #[test]
+    fn a_development_key_is_trusted_only_when_given_and_its_licenses_say_so() {
+        let developer = [8; 32];
+        let dev_token = sign(
+            &claims(&[ON_DEVICE_AI], None),
+            &developer,
+            APPLICATION,
+            DocumentKind::License,
+        )
+        .unwrap();
+        let dev_key = swavan_license_protocol::public_key(&developer).unwrap();
+        let trusted = authority().with_development(Some(&dev_key));
+        let license = verify(&dev_token, &trusted, now()).unwrap();
+        assert!(license.development && license.allows(Feature::OnDeviceAi));
+        assert!(status(&dev_token, &trusted, now()).development);
+        // The pinned key is tried first, and its licenses are never development ones.
+        assert!(
+            !verify(&token(&[ON_DEVICE_AI]), &trusted, now())
+                .unwrap()
+                .development
+        );
+        // Without a development key the same token is no license.
+        let pinned_only = authority().with_development(None);
+        assert_eq!(status(&dev_token, &pinned_only, now()), License::none());
+        assert!(matches!(
+            verify(&dev_token, &pinned_only, now()),
+            Err(Error::InvalidLicense)
+        ));
     }
 
     #[test]

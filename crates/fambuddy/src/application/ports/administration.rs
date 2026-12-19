@@ -20,6 +20,13 @@ pub struct PhoneSession {
 }
 pub trait AdministrationRepository {
     fn device_count(&self) -> Result<i64, Error>;
+    /// Every live phone session on this device, whatever family it belongs to, for the
+    /// hub's command line. A parent's own listing is family-scoped: see
+    /// `IdentityRepository::phones`.
+    fn all_phones(&self) -> Result<Vec<crate::application::models::PhoneSummary>, Error>;
+    /// Ends one phone's session from the command line, without a family to check it
+    /// against. A parent's revoke is family-scoped: see `IdentityRepository::revoke_phone`.
+    fn revoke_any_phone(&self, phone: Uuid) -> Result<(), Error>;
     fn create_device(&self, device: &InitialDevice) -> Result<(), Error>;
     fn active_family(&self) -> Result<Uuid, Error>;
     fn save_pairing(&self, pairing: &PairingCode) -> Result<(), Error>;

@@ -1,5 +1,5 @@
 use crate::application::provider::{ApprovedQuestion, Provider};
-use crate::domain::{AiConfig, Error};
+use crate::domain::{ai_status::ProviderFailure, conversation::Exchange, AiConfig, Error};
 use async_trait::async_trait;
 use serde_json::{json, Value};
 
@@ -95,22 +95,44 @@ pub fn destination(c: &AiConfig) -> Result<String, Error> {
     Ok(format!("{} | {}", url.as_str(), c.model))
 }
 
-fn body(protocol: Protocol, model: &str, question: &str) -> Value {
+/// The conversation so far, then the question, as alternating user and assistant
+/// messages; the question is always the last user message.
+pub(super) fn messages(history: &[Exchange], question: &str) -> Vec<Value> {
+    history
+        .iter()
+        .flat_map(|exchange| {
+            [
+                json!({"role":"user","content":exchange.question}),
+                json!({"role":"assistant","content":exchange.answer}),
+            ]
+        })
+        .chain([json!({"role":"user","content":question})])
+        .collect()
+}
+
+fn body(protocol: Protocol, model: &str, question: &str, history: &[Exchange]) -> Value {
     match protocol {
         Protocol::OpenAi => json!({
             "model":model,"store":false,"max_completion_tokens":1024,
-            "messages":[{"role":"user","content":question}]
+            "messages":messages(history, question)
         }),
-        Protocol::Compatible => json!({
-            "model":model,"max_tokens":1024,"messages":[{"role":"user","content":question}]
+        Protocol::Compatible | Protocol::Claude => json!({
+            "model":model,"max_tokens":1024,"messages":messages(history, question)
         }),
-        Protocol::Claude => json!({
-            "model":model,"max_tokens":1024,"messages":[{"role":"user","content":question}]
-        }),
-        Protocol::Gemini => json!({
-            "contents":[{"role":"user","parts":[{"text":question}]}],
-            "generationConfig":{"maxOutputTokens":1024}
-        }),
+        // Gemini names the assistant "model" and nests text in parts.
+        Protocol::Gemini => {
+            let contents: Vec<Value> = history
+                .iter()
+                .flat_map(|exchange| {
+                    [
+                        json!({"role":"user","parts":[{"text":exchange.question}]}),
+                        json!({"role":"model","parts":[{"text":exchange.answer}]}),
+                    ]
+                })
+                .chain([json!({"role":"user","parts":[{"text":question}]})])
+                .collect();
+            json!({"contents":contents,"generationConfig":{"maxOutputTokens":1024}})
+        }
     }
 }
 
@@ -183,7 +205,8 @@ impl Provider for HttpProvider {
             return Err(Error::Provider);
         }
         let (protocol, url) = target(&config)?;
-        // No environment proxy, redirects, tools, history, attachments or retry.
+        // No environment proxy, redirects, tools, attachments or retry; history is only
+        // the speaker's approved conversation on this device.
         let client = reqwest::Client::builder()
             .no_proxy()
             .redirect(reqwest::redirect::Policy::none())
@@ -191,9 +214,12 @@ impl Provider for HttpProvider {
             .timeout(std::time::Duration::from_secs(20))
             .build()
             .map_err(|_| Error::Provider)?;
-        let request = client
-            .post(url)
-            .json(&body(protocol, &config.model, question.text));
+        let request = client.post(url).json(&body(
+            protocol,
+            &config.model,
+            question.text,
+            question.history,
+        ));
         let request = match protocol {
             Protocol::OpenAi | Protocol::Compatible => request.bearer_auth(&config.api_key),
             Protocol::Claude => request
@@ -201,9 +227,17 @@ impl Provider for HttpProvider {
                 .header("anthropic-version", "2023-06-01"),
             Protocol::Gemini => request.header("x-goog-api-key", &config.api_key),
         };
-        let mut response = request.send().await.map_err(|_| Error::Provider)?;
+        let mut response = request.send().await.map_err(|error| {
+            Error::ProviderFailed(if error.is_timeout() {
+                ProviderFailure::Timeout
+            } else {
+                ProviderFailure::Unreachable
+            })
+        })?;
         if !response.status().is_success() {
-            return Err(Error::Provider);
+            // Only the status is reported; the provider's response body is never shown.
+            return Err(ProviderFailure::from_status(response.status().as_u16())
+                .map_or(Error::Provider, Error::ProviderFailed));
         }
         let mut bytes = Vec::new();
         while let Some(chunk) = response.chunk().await.map_err(|_| Error::Provider)? {
@@ -281,14 +315,48 @@ mod tests {
     }
 
     #[test]
+    fn history_is_sent_as_alternating_turns_before_the_question() {
+        let history = [
+            Exchange {
+                question: "What is a star?".into(),
+                answer: "A ball of hot gas.".into(),
+            },
+            Exchange {
+                question: "Is the sun one?".into(),
+                answer: "Yes.".into(),
+            },
+        ];
+        for protocol in [Protocol::OpenAi, Protocol::Compatible, Protocol::Claude] {
+            let sent = body(protocol, "m", "How far is it?", &history);
+            let roles: Vec<_> = sent["messages"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|m| m["role"].as_str().unwrap().to_owned())
+                .collect();
+            assert_eq!(roles, ["user", "assistant", "user", "assistant", "user"]);
+            assert_eq!(sent["messages"][0]["content"], "What is a star?");
+            assert_eq!(sent["messages"][3]["content"], "Yes.");
+            assert_eq!(sent["messages"][4]["content"], "How far is it?");
+        }
+        let gemini = body(Protocol::Gemini, "m", "How far is it?", &history);
+        let contents = gemini["contents"].as_array().unwrap();
+        assert_eq!(contents.len(), 5);
+        assert_eq!(contents[1]["role"], "model");
+        assert_eq!(contents[1]["parts"][0]["text"], "A ball of hot gas.");
+        assert_eq!(contents[4]["role"], "user");
+        assert_eq!(contents[4]["parts"][0]["text"], "How far is it?");
+    }
+
+    #[test]
     fn bodies_and_answers_follow_each_provider_protocol() {
-        assert_eq!(body(Protocol::OpenAi, "m", "q")["store"], false);
+        assert_eq!(body(Protocol::OpenAi, "m", "q", &[])["store"], false);
         assert_eq!(
-            body(Protocol::Claude, "m", "q")["messages"][0]["content"],
+            body(Protocol::Claude, "m", "q", &[])["messages"][0]["content"],
             "q"
         );
         assert_eq!(
-            body(Protocol::Gemini, "m", "q")["contents"][0]["parts"][0]["text"],
+            body(Protocol::Gemini, "m", "q", &[])["contents"][0]["parts"][0]["text"],
             "q"
         );
         let openai = json!({"choices":[{"finish_reason":"stop","message":{"content":"Hi"}}]});

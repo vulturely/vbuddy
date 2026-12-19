@@ -2,15 +2,11 @@
 name = "fambuddy-quality"
 version = "0.1.0"
 edition = "2021"
-license = "MIT"
+license.workspace = true
 description = "Native repository coding rules and per-file coverage gates"
 
 [lints]
 workspace = true
-
-[features]
-default = []
-linux = []
 
 [dependencies]
 serde_json = "1"

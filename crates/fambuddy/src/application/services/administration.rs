@@ -5,7 +5,7 @@ use super::{
     credentials::{hash, secret, time},
     repository::Repository,
 };
-use crate::domain::Error;
+use crate::domain::{session, Error};
 use chrono::Utc;
 use uuid::Uuid;
 
@@ -55,22 +55,25 @@ impl<'a> Administration<'a> {
     }
     pub fn phone_code(&mut self) -> Result<String, Error> {
         let tx = self.repository.begin()?;
-        let family = tx.active_family()?;
-        let token = secret("vfp_");
-        tx.save_pairing(&PairingCode {
-            family,
-            token_hash: hash(&token, "vfp_")?,
-            expires: time() + 120_000,
-        })?;
+        let minted = super::pairing::mint_phone_pairing(tx.as_ref())?;
         tx.commit()?;
-        Ok(token)
+        Ok(minted.code)
     }
     pub fn pair_phone(&mut self, code: &str) -> Result<PairedPhone, Error> {
         let tx = self.repository.begin()?;
         let hashed = hash(code, "vfp_")?;
         let family = tx.pairing_family(&hashed, time())?;
+        // A family at the cap gives up its least recently used sessions to make room,
+        // which is also what frees their relay channels: a channel is reclaimed when
+        // its phone is revoked or lapses, so without this an abandoned session held one
+        // for a whole window and a household could reach the channel limit by
+        // reinstalling the app.
+        let live = tx.phones(family)?;
+        for phone in live.iter().rev().take(session::crowded_out(live.len())) {
+            tx.revoke_phone(family, phone.id)?;
+        }
         let token = secret("vps_");
-        let expires = Utc::now() + chrono::Duration::hours(12);
+        let expires = Utc::now() + chrono::Duration::milliseconds(session::LIFETIME_MS);
         tx.save_phone(&PhoneSession {
             id: Uuid::new_v4(),
             family,
@@ -84,6 +87,17 @@ impl<'a> Administration<'a> {
             family,
             expires_at: expires,
         })
+    }
+    pub fn phones(&mut self) -> Result<Vec<crate::application::models::PhoneSummary>, Error> {
+        let tx = self.repository.begin()?;
+        let phones = tx.all_phones()?;
+        tx.commit()?;
+        Ok(phones)
+    }
+    pub fn revoke_phone(&mut self, phone: Uuid) -> Result<(), Error> {
+        let tx = self.repository.begin()?;
+        tx.revoke_any_phone(phone)?;
+        tx.commit()
     }
     pub fn revoke_phones(&mut self) -> Result<(), Error> {
         let tx = self.repository.begin()?;
@@ -101,18 +115,8 @@ impl<'a> Administration<'a> {
         if !device.muted {
             return Err(Error::Invalid);
         }
-        let invite =
-            vulture_chat_crypto::bootstrap::Invite::generate(&device.id.to_string(), time())
-                .map_err(|_| Error::Invalid)?;
-        let code = invite.code().map_err(|_| Error::Invalid)?;
-        tx.prune_setups()?;
-        tx.save_invitation(&super::onboarding_store::NewInvitation {
-            id: invite.id,
-            device: device.id,
-            code: code.clone(),
-            expires: invite.expires_at,
-        })?;
+        let minted = super::pairing::mint_relay_invitation(tx.as_ref(), device.id)?;
         tx.commit()?;
-        Ok(code)
+        Ok(minted.code)
     }
 }

@@ -1,10 +1,12 @@
 {
   "name": "vbuddy",
   "version": "0.1.0",
+  "license": "GPL-3.0-or-later",
   "private": true,
   "packageManager": "pnpm@10.25.0",
   "scripts": {
     "build:pi": "bash scripts/build/build-raspberry-pi.sh",
+  "check:context": "bash scripts/build/check-build-context.sh",
     "verify": "bash scripts/verification/verify.sh",
     "verify:mobile": "bash devices/fambuddy/scripts/verification/verify-mobile.sh",
     "verify:coverage": "bash scripts/verification/coverage.sh",
@@ -25,5 +27,13 @@
     "svelte": "5",
     "typescript-eslint": "8.72.1",
     "typescript": "6.0.2"
+  },
+  "pnpm": {
+    "overrides": {
+      "minimatch@>=7.0.0 <11.0.1": "^11.0.8"
+    },
+    "patchedDependencies": {
+      "deepmerge@4.3.1": "patches/deepmerge@4.3.1.patch"
+    }
   }
 }

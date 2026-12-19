@@ -68,15 +68,22 @@ impl AdministrationRepository for SqlCipherTransaction<'_> {
     }
     fn save_phone(&self, p: &PhoneSession) -> Result<(), Error> {
         self.0.execute(
-            "INSERT INTO phones(id,family,token_hash,expires) VALUES(?1,?2,?3,?4)",
+            "INSERT INTO phones(id,family,token_hash,expires,paired,seen) VALUES(?1,?2,?3,?4,?5,?5)",
             params![
                 p.id.to_string(),
                 p.family.to_string(),
                 p.token_hash,
-                p.expires
+                p.expires,
+                super::credentials::time()
             ],
         )?;
         Ok(())
+    }
+    fn all_phones(&self) -> Result<Vec<crate::application::models::PhoneSummary>, Error> {
+        super::identity::phones(&self.0, None)
+    }
+    fn revoke_any_phone(&self, phone: Uuid) -> Result<(), Error> {
+        super::identity::revoke_phone(&self.0, None, phone)
     }
     fn consume_pairing(&self, token_hash: &str) -> Result<(), Error> {
         self.0.execute(
@@ -86,7 +93,7 @@ impl AdministrationRepository for SqlCipherTransaction<'_> {
         Ok(())
     }
     fn revoke_all_authority(&self) -> Result<(), Error> {
-        self.0.execute_batch("UPDATE phones SET revoked=1; UPDATE endpoint_grants SET revoked=1; DELETE FROM remote_channels; DELETE FROM setup_invitations; DELETE FROM pairings; DELETE FROM talks; UPDATE turns SET body=NULL,completed=1,stage='Cancelled';")?;
+        self.0.execute_batch("UPDATE phones SET revoked=1; UPDATE endpoint_grants SET revoked=1; DELETE FROM remote_channels; DELETE FROM setup_invitations; DELETE FROM pairings; DELETE FROM talks; UPDATE turns SET body=NULL,completed=1,stage='Cancelled'; DELETE FROM conversation_exchanges;")?;
         Ok(())
     }
     fn speaker_count(&self, device: Uuid) -> Result<i64, Error> {

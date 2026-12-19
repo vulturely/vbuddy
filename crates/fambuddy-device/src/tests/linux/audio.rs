@@ -369,7 +369,18 @@ fn missing_runtime_resources_and_a_live_player_losing_stdin_fail_without_retaini
         std::thread::sleep(Duration::from_millis(5));
     }
     assert!(ready.exists());
-    assert!(player.play_program(&config, &[0; 640], &program).is_err());
+    // A child that another test thread forks but has not yet exec'd briefly holds a copy
+    // of the pipe's read end, so a write can still land. Twenty writes stay well under
+    // the pipe buffer, so the error is the closed reader, not a full pipe.
+    let mut failed = false;
+    for _ in 0..20 {
+        if player.play_program(&config, &[0; 640], &program).is_err() {
+            failed = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    assert!(failed);
     player.stop();
     assert!(AudioLease::acquire(
         &socket,

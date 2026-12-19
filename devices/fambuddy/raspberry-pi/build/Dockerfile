@@ -5,6 +5,8 @@ FROM --platform=$BUILDPLATFORM node:24-bookworm-slim@sha256:55fb5f5a527ea2c5c4a9
 WORKDIR /src
 RUN corepack enable && corepack prepare pnpm@10.25.0 --activate
 COPY package.json pnpm-lock.yaml pnpm-workspace.yaml ./
+# The lockfile records a patch hash, so pnpm reads the patch itself on install.
+COPY patches ./patches
 COPY apps/device-display ./apps/device-display
 RUN pnpm install --frozen-lockfile && pnpm display:build
 
@@ -32,6 +34,47 @@ RUN curl -fL https://github.com/alphacep/vosk-api/releases/download/v0.3.45/vosk
  && curl -fL https://raw.githubusercontent.com/alphacep/vosk-api/v0.3.45/COPYING -o native/share/licenses/vosk-COPYING \
  && LD_LIBRARY_PATH=/b/native/lib ldd native/lib/libpiper.so native/lib/libvosk.so | tee /b/ldd.txt \
  && ! grep -q "not found" /b/ldd.txt
+# Piper's build links espeak-ng into libpiper.so and ships ONNX Runtime beside it, so a
+# release redistributes both. Carry their notices and record the exact revision each
+# binary was built from, read from the build itself so it cannot drift from the sources.
+RUN <<'NOTICES' bash -e
+licenses=/b/native/share/licenses
+espeak=/b/piper-build/espeak_ng/src/espeak_ng_external
+onnx=$(echo /b/piper-source/libpiper/lib/onnxruntime-linux-aarch64-*)
+for notice in COPYING COPYING.APACHE COPYING.BSD2 COPYING.UCD; do
+  cp "$espeak/$notice" "$licenses/espeak-ng-$notice"
+done
+cp "$onnx/LICENSE" "$licenses/onnxruntime-LICENSE"
+cp "$onnx/ThirdPartyNotices.txt" "$licenses/onnxruntime-ThirdPartyNotices.txt"
+piper_commit=$(git -C /b/piper-source rev-parse HEAD)
+espeak_commit=$(sed -n "s/.*Failed to checkout tag: '\([0-9a-f]\{40\}\)'.*/\1/p" \
+  /b/piper-build/espeak_ng/tmp/espeak_ng_external-gitclone.cmake | head -1)
+vosk_version=$(echo /b/vosk-linux-aarch64-* | sed 's/.*-//')
+onnx_version=$(cat "$onnx/VERSION_NUMBER")
+onnx_commit=$(cat "$onnx/GIT_COMMIT_ID")
+for value in "$piper_commit" "$espeak_commit" "$vosk_version" "$onnx_version" "$onnx_commit"; do
+  test -n "$value"
+done
+cat >"$licenses/speech-SOURCES.md" <<SOURCES
+# Corresponding sources for the native speech bundle
+
+Every library in \`lib/\` and the phonemizer data in \`share/espeak-ng-data\` was built
+from the exact upstream revision below by
+\`devices/fambuddy/raspberry-pi/build/Dockerfile\`. espeak-ng is linked into
+\`libpiper.so\`, so its GPL-3 terms cover that library as redistributed here; the
+notices are in this directory.
+
+| Component | Revision | Upstream source |
+| --- | --- | --- |
+| libpiper (piper1-gpl) | $piper_commit | https://github.com/OHF-Voice/piper1-gpl |
+| espeak-ng | $espeak_commit | https://github.com/espeak-ng/espeak-ng |
+| ONNX Runtime | v$onnx_version ($onnx_commit) | https://github.com/microsoft/onnxruntime/releases/tag/v$onnx_version |
+| libvosk (vosk-api) | v$vosk_version | https://github.com/alphacep/vosk-api/releases/tag/v$vosk_version |
+
+A request for the corresponding source of a GPL component in this bundle is answered
+from those revisions; see docs/platform-build-deploy.md for the build that produced it.
+SOURCES
+NOTICES
 
 # The on-device AI server (docs/local-ai.md): llama.cpp's llama-server from the pinned,
 # checksum-verified v0.8.0 source, cross-compiled for ARM64 on the builder CPU. Two static
@@ -93,8 +136,13 @@ COPY Cargo.toml Cargo.lock ./
 COPY crates ./crates
 COPY contracts ./contracts
 COPY vendor ./vendor
+# A development SAP's license key, for local builds only; the hub's build.rs refuses it
+# whenever RELEASE_VERSION is set. See docs/licensing.md.
+ARG DEV_LICENSE_KEY=
+ARG RELEASE_VERSION=
 RUN --mount=type=cache,id=vbuddy-pi-registry-${BUILDARCH},target=/usr/local/cargo/registry,sharing=locked \
     --mount=type=cache,id=vbuddy-pi-target-${BUILDARCH},target=/src/target,sharing=locked \
+    FAMBUDDY_DEV_LICENSE_KEY="$DEV_LICENSE_KEY" FAMBUDDY_RELEASE_VERSION="$RELEASE_VERSION" \
     cargo build --locked --release --target aarch64-unknown-linux-gnu \
       -p fambuddy --features server,remote-relay --bin fambuddy-hub \
     && cargo build --locked --release --target aarch64-unknown-linux-gnu \
@@ -114,6 +162,9 @@ ARG SOURCE_DATE_EPOCH=0
 # The release tag (CI only). The signed updater compares it with the installed VERSION;
 # local builds have none and are never updated automatically.
 ARG RELEASE_VERSION=
+# Recorded in BUILD-INFO.txt: whether the hub trusts a development license key, worked
+# out from the key itself so a direct `docker buildx build` cannot record it wrongly.
+ARG DEV_LICENSE_KEY=
 COPY --from=rust /out /bundle
 COPY --from=screen /src/target/device-display /bundle/target/device-display
 COPY --from=native /b/native /bundle/target/native
@@ -137,7 +188,8 @@ RUN /bundle/target/release/fambuddy-device --help \
 WORKDIR /bundle
 RUN printf '%s\n' "revision=$SOURCE_REVISION" "source_state=$SOURCE_STATE" \
       'target=aarch64-unknown-linux-gnu' 'os_baseline=Debian 12 Bookworm (glibc 2.36)' \
-      'rust=1.98.1' "release_version=$RELEASE_VERSION" > BUILD-INFO.txt \
+      'rust=1.98.1' "release_version=$RELEASE_VERSION" \
+      "development_license_key=$([ -n "$DEV_LICENSE_KEY" ] && echo yes || echo no)" > BUILD-INFO.txt \
     && if [ -n "$RELEASE_VERSION" ]; then printf '%s\n' "$RELEASE_VERSION" > VERSION; fi \
     && find . -type f ! -name SHA256SUMS -print0 | sort -z | xargs -0 sha256sum > SHA256SUMS \
     && mkdir /export \

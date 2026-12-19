@@ -11,6 +11,31 @@ pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
         #[cfg(feature = "remote-relay")]
         Some("pair-relay") => println!("{}", hub.relay_code().await?),
         Some("pair-phone") => println!("{}", hub.phone_code().await?),
+        Some("list-phones") => {
+            let phones = hub
+                .phones()
+                .await?
+                .into_iter()
+                .map(|phone| {
+                    serde_json::json!({
+                        "id": phone.id,
+                        "paired_at": phone.paired,
+                        "last_seen_at": phone.seen,
+                        "expires_at": phone.expires,
+                    })
+                })
+                .collect::<Vec<_>>();
+            println!("{}", serde_json::Value::Array(phones));
+        }
+        Some("revoke-phone") => {
+            hub.revoke_phone(
+                std::env::args()
+                    .nth(2)
+                    .ok_or("Phone ID required")?
+                    .parse()?,
+            )
+            .await?;
+        }
         Some("revoke-phones") => hub.revoke_phones().await?,
         Some("enroll") => {
             use std::io::Read;
@@ -28,7 +53,11 @@ pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
             println!("Enrolled speaker {id}");
         }
         Some("serve") => super::run::serve(hub).await?,
-        _ => return Err("Use init, pair-phone, revoke-phones or serve".into()),
+        _ => {
+            return Err(
+                "Use init, pair-phone, list-phones, revoke-phone, revoke-phones or serve".into(),
+            )
+        }
     }
     Ok(())
 }

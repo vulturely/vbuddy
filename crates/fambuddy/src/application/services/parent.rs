@@ -10,7 +10,7 @@ use crate::domain::{
     license::Feature,
     local_ai::Step,
     policy::{Scope, Stage, Turn},
-    screen_pin, Error,
+    screen_pin, session, Error,
 };
 use chrono::Utc;
 use uuid::Uuid;
@@ -29,6 +29,8 @@ struct DeviceAccess<'a> {
     device: Device,
     /// The device's on-device AI may answer now.
     local: bool,
+    /// Why it may not (`Hub::local_status`).
+    status: crate::domain::ai_status::LocalStatus,
 }
 
 /// Where a routed request leaves the command: waiting (with its notice), an on-device job
@@ -50,7 +52,7 @@ impl Hub {
     pub async fn parent(&self, token: &str, command: ParentCommand) -> Result<Output, Error> {
         let mutating = !matches!(
             command,
-            ParentCommand::List { .. } | ParentCommand::Talk { .. }
+            ParentCommand::List { .. } | ParentCommand::Talk { .. } | ParentCommand::ListPhones {}
         );
         let result = {
             let mut repository = self.repository.lock().await;
@@ -85,10 +87,44 @@ impl Hub {
         command: ParentCommand,
     ) -> Result<ParentResult, Error> {
         let parent = transaction.parent(token)?;
+        // Every command a parent sends is proof the app is in use, so the idle
+        // timeout starts again from here. Without this the session died on a
+        // fixed schedule and took the FamBuddy out of the family's device list
+        // while a parent was still looking at it.
+        if let Some(expires) = parent
+            .expires
+            .and_then(|at| session::renewal(at, super::credentials::time()))
+        {
+            transaction.renew_parent(parent.id, expires)?;
+        }
         transaction.prune()?;
         match command {
             ParentCommand::Logout {} => {
                 transaction.logout(parent.id)?;
+                Ok(ParentResult::Done(Box::default(), None, None))
+            }
+            ParentCommand::ListPhones {} => {
+                let output = Output {
+                    phones: transaction
+                        .phones(parent.family)?
+                        .into_iter()
+                        .map(|phone| Phone {
+                            id: phone.id,
+                            paired: phone.paired,
+                            seen: phone.seen,
+                            expires: phone.expires,
+                            current: phone.id == parent.id,
+                        })
+                        .collect(),
+                    ..Output::default()
+                };
+                Ok(ParentResult::Done(Box::new(output), None, None))
+            }
+            // A parent revokes a phone of their own family, their own included, which
+            // ends that session as a logout does. The family comes from the caller's
+            // token, never from the request, so a parent cannot reach another household.
+            ParentCommand::RevokePhone { phone } => {
+                transaction.revoke_phone(parent.family, phone)?;
                 Ok(ParentResult::Done(Box::default(), None, None))
             }
             ParentCommand::List { family } => {
@@ -103,7 +139,7 @@ impl Hub {
                     .collect();
                 for device in &devices {
                     output.settings.push(self.settings(device));
-                    output.turns.extend(transaction.views(device)?);
+                    output.turns.extend(transaction.views(device, parent.id)?);
                     output
                         .voice_labels
                         .extend(transaction.voice_labels(device.id)?);
@@ -119,15 +155,46 @@ impl Hub {
                 {
                     return Err(Error::Forbidden);
                 }
+                if command.needs_agent() {
+                    self.require_buddy()?;
+                }
                 let access = DeviceAccess {
                     transaction,
                     parent,
                     local: self.local_ready(&device),
+                    status: self.local_status(&device),
                     device,
                 };
                 self.device_action(&access, command)
             }
         }
+    }
+
+    /// Mutes listening, keeping every other setting, and clears what was being said.
+    pub(super) fn mute_listening(
+        &self,
+        transaction: &dyn Transaction,
+        device: &Device,
+    ) -> Result<(), Error> {
+        transaction.configure(&Settings {
+            device: device.id,
+            wake_word: device.wake_word.clone(),
+            muted: true,
+            camera_enabled: device.camera_enabled,
+            captions_enabled: device.captions_enabled,
+            screen_pin_set: device.screen_pin_set,
+            updates: device.updates.clone(),
+            license: License::default(),
+            ai_mode: Default::default(),
+            local_ai: false,
+            screen: Default::default(),
+            role: self.role,
+            name: device.name.clone(),
+            local_ai_status: Default::default(),
+            enrollment: None,
+        })?;
+        self.captions.clear(device.id);
+        Ok(())
     }
 
     fn device_action(
@@ -155,6 +222,11 @@ impl Hub {
                     license: License::default(),
                     ai_mode: Default::default(),
                     local_ai: false,
+                    screen: Default::default(),
+                    role: self.role,
+                    name: device.name.clone(),
+                    local_ai_status: Default::default(),
+                    enrollment: None,
                 })?;
                 if muted {
                     self.captions.clear(device.id);
@@ -245,6 +317,17 @@ impl Hub {
             ParentCommand::InstallLicense { token, .. } => {
                 self.install_license(transaction, device, &token)?
             }
+            ParentCommand::Rename { name, .. } => {
+                let name = crate::domain::buddy::name(&name)?;
+                // Unique among this hub's Buddies; the parent app checks across hubs.
+                let taken = transaction.devices(device.family)?.iter().any(|other| {
+                    other.id != device.id && crate::domain::buddy::same_name(&other.name, &name)
+                });
+                if taken {
+                    return Err(Error::NameTaken);
+                }
+                transaction.rename(device.id, &name)?;
+            }
             ParentCommand::LabelVoice {
                 speaker,
                 name,
@@ -256,6 +339,37 @@ impl Hub {
                     speaker,
                     &VoiceLabel::new(&name, role)?,
                 )?;
+            }
+            ParentCommand::ConfigureScreen {
+                volume,
+                theme,
+                unmute,
+                ..
+            } => {
+                transaction
+                    .store_screen(device.id, &device.screen.configure(volume, theme, unmute)?)?;
+            }
+            ParentCommand::RemoveVoice { speaker, .. } => {
+                transaction.remove_voice(device.id, speaker)?;
+                // Muted, the device drops what it was listening for and reloads its voices
+                // before a parent lets it listen again.
+                self.mute_listening(transaction, device)?;
+            }
+            ParentCommand::EnrollVoice { name, role, .. } => {
+                let count = transaction.speaker_count(device.id)?;
+                if count >= i64::try_from(crate::domain::enrollment::MAX_VOICES).unwrap_or(i64::MAX)
+                {
+                    return Err(Error::VoicesFull);
+                }
+                let request = crate::domain::enrollment::Enrollment::request(
+                    &name,
+                    role,
+                    Utc::now().timestamp(),
+                )?;
+                // The microphone is free for recording only while listening is muted; the
+                // device reloads its voices before a parent lets it listen again.
+                self.mute_listening(transaction, device)?;
+                transaction.store_enrollment(device.id, &request)?;
             }
             ParentCommand::Cancel { turn, .. } => {
                 let mut turn = transaction.load(device, turn)?;
@@ -333,13 +447,16 @@ impl Hub {
                 self.audio.remove(session);
                 self.signals.remove(session);
             }
-            ParentCommand::Logout {} | ParentCommand::List { .. } => return Err(Error::Invalid),
+            ParentCommand::Logout {}
+            | ParentCommand::List { .. }
+            | ParentCommand::ListPhones {}
+            | ParentCommand::RevokePhone { .. } => return Err(Error::Invalid),
         }
         let device = transaction.device(device.id)?;
         Ok(ParentResult::Done(
             Box::new(Output {
                 settings: vec![self.settings(&device)],
-                turns: transaction.views(&device)?,
+                turns: transaction.views(&device, access.parent.id)?,
                 captions: self.captions.shown(std::slice::from_ref(&device)),
                 voice_labels: transaction.voice_labels(device.id)?,
                 ..Output::default()
@@ -365,6 +482,7 @@ impl DeviceAccess<'_> {
             device: &self.device,
             parent: self.parent.id,
             local: self.local,
+            status: self.status,
         }
     }
 
@@ -432,20 +550,8 @@ impl DeviceAccess<'_> {
             turn: Uuid::new_v4(),
             destination_revision: Uuid::new_v4(),
         };
-        let mut turn = Turn::new(
-            scope.clone(),
-            text.clone(),
-            now,
-            now + chrono::Duration::minutes(2),
-        )?
-        .with_origin(Origin::parent_app());
         // Parent-authored announcements are local actions, never provider requests.
-        let review = turn.review(&scope, now)?.id;
-        turn.approve(&scope, &review, now)?;
-        turn.claim_question(&scope, now)?;
-        turn.receive_answer(&scope, text, AnswerSource::Parent, now)?;
-        let review = turn.review(&scope, now)?.id;
-        turn.approve(&scope, &review, now)?;
+        let turn = Turn::announcement(scope, text, now, now + chrono::Duration::minutes(2))?;
         self.transaction.insert(NewTurn {
             turn: &turn,
             destination: "Local announcement",

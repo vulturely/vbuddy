@@ -29,6 +29,7 @@ impl Hub {
             let mut repository = self.repository.lock().await;
             let transaction = repository.begin()?;
             let device = transaction.authenticate_device(token)?;
+            self.require_buddy()?;
             if device.muted || transaction.active_talk(&device)?.is_some() {
                 return Err(Error::Invalid);
             }

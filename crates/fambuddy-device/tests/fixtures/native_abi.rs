@@ -244,7 +244,7 @@ pub unsafe extern "C" fn piper_synthesize_next(
         } else {
             22050
         },
-        is_last: voice.mode == "last",
+        is_last: voice.mode == "last" || voice.mode == "done",
         phonemes: ptr::null(),
         num_phonemes: 0,
         phoneme_ids: ptr::null(),
@@ -253,5 +253,10 @@ pub unsafe extern "C" fn piper_synthesize_next(
         num_alignments: 0,
     };
     voice.step += 1;
-    0
+    // Real libpiper: the final chunk comes with PIPER_DONE rather than before it.
+    if voice.mode == "done" {
+        1
+    } else {
+        0
+    }
 }

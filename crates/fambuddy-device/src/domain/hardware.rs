@@ -484,6 +484,9 @@ pub struct AutoOptions {
     pub networks: Vec<String>,
     pub screen: ScreenChoice,
     pub redetect: bool,
+    /// `--enable-listening` (`Some(true)`) or `--disable-listening` (`Some(false)`): the
+    /// administrator's explicit choice to run the microphone service; `None` keeps it.
+    pub listening: Option<bool>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -534,6 +537,40 @@ pub fn alsa_device(name: &str, cards: &[SoundCard]) -> Option<(u32, u32)> {
         }
         _ => lowest(),
     }
+}
+/// A kept ALSA name, made to survive card renumbering: a name with a card number
+/// (`plughw:2,0`, `hw:CARD=2,DEV=0`) becomes that card's id (`plughw:CARD=C920,DEV=0`)
+/// while the number lists that device, and `None` when it no longer does. Names by id,
+/// `default` and anything that is not `prefix:card[,device]` come back unchanged.
+pub fn stable_alsa(name: &str, cards: &[SoundCard]) -> Option<String> {
+    let Some((prefix, arguments)) = name.split_once(':') else {
+        return Some(name.to_owned());
+    };
+    let mut card = None;
+    let mut device = 0;
+    for (index, argument) in arguments.split(',').enumerate() {
+        let (key, value) = argument.split_once('=').unwrap_or(if index == 0 {
+            ("CARD", argument)
+        } else {
+            ("DEV", argument)
+        });
+        match key {
+            "CARD" => match value.parse::<u32>() {
+                Ok(number) => card = Some(number),
+                Err(_) => return Some(name.to_owned()),
+            },
+            "DEV" => match value.parse() {
+                Ok(value) => device = value,
+                Err(_) => return Some(name.to_owned()),
+            },
+            _ => return Some(name.to_owned()),
+        }
+    }
+    let card = card?;
+    cards
+        .iter()
+        .find(|listed| listed.card == card && listed.device == device)
+        .map(|listed| format!("{prefix}:CARD={},DEV={device}", listed.id))
 }
 /// A systemd drop-in that lets a service open exactly one ALSA PCM device and its
 /// card's control node, or no sound device when none is found.

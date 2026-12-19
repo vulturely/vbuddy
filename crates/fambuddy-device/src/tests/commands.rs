@@ -108,6 +108,10 @@ impl NativeCommandHost for Host {
         self.check("enroll")?;
         Ok(vec![vec![0.25]])
     }
+    fn listen_test(&self, _: &Configuration, _: u64) -> Result<serde_json::Value> {
+        self.check("listen-test")?;
+        Ok(serde_json::json!({"heard": []}))
+    }
     fn display(&self, _: ViewerOptions) -> Result<()> {
         self.check("display")
     }
@@ -149,6 +153,7 @@ impl NativeCommandHost for Host {
         Ok(UpgradeOutcome {
             message: "Upgraded.".into(),
             backup: "/backup".into(),
+            devices: vec![],
         })
     }
     fn auto_install(
@@ -212,6 +217,10 @@ fn commands() -> Vec<Command> {
             config: "config".into(),
             enroll: true,
         },
+        Command::ListenTest {
+            config: "config".into(),
+            seconds: 15,
+        },
         Command::GatewayStatus("config".into()),
         Command::Display(ViewerOptions {
             socket: "socket".into(),
@@ -236,6 +245,7 @@ fn commands() -> Vec<Command> {
                 app_origin: "https://app.example".into(),
                 media: Default::default(),
                 hardware: None,
+                role: None,
             },
         },
         Command::Upgrade(UpgradeOptions {
@@ -247,6 +257,7 @@ fn commands() -> Vec<Command> {
             networks: vec!["192.168.1.0/24".into()],
             media: Default::default(),
             hardware: None,
+            role: None,
         }),
         Command::AutoInstall(crate::domain::hardware::AutoOptions {
             repo: "bundle".into(),
@@ -258,10 +269,12 @@ fn commands() -> Vec<Command> {
                 app_origin: String::new(),
                 media: Default::default(),
                 hardware: None,
+                role: None,
             },
             networks: vec![],
             screen: crate::domain::hardware::ScreenChoice::Auto,
             redetect: false,
+            listening: None,
         }),
         Command::Screen { enable: true },
         Command::Update { check_only: true },
@@ -326,6 +339,7 @@ fn typed_command_composition_delegates_success_and_propagates_every_native_failu
                 assert!(matches!(result, Output::Lines(ref lines) if lines.len() == 2))
             }
             Command::GatewayStatus(_)
+            | Command::ListenTest { .. }
             | Command::Update { .. }
             | Command::BenchmarkVoice { .. }
             | Command::BenchmarkRecognition { .. } => assert!(matches!(result, Output::Json(_))),

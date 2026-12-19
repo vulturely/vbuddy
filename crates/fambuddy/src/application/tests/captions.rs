@@ -14,6 +14,9 @@ fn device(captions_enabled: bool) -> Device {
         license_token: None,
         ai_mode: Default::default(),
         provider_configured: false,
+        screen: Default::default(),
+        name: String::new(),
+        enrollment: None,
     }
 }
 fn caption(device: &Device, turn: Uuid) -> Caption {

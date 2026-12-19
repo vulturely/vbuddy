@@ -42,6 +42,7 @@ impl NativeCommandHost for NativeCommands {
                 agent.watch_network();
             }
             agent.watch_updates();
+            agent.watch_screen();
             agent.watch_timers();
             let _display = if display.enabled {
                 Some(super::display_ipc::DisplayServer::bind(
@@ -59,6 +60,9 @@ impl NativeCommandHost for NativeCommands {
     }
     fn enroll(&self, config: &Configuration) -> Result<Vec<Vec<f64>>> {
         crate::application::services::capture::linux::enroll(config)
+    }
+    fn listen_test(&self, config: &Configuration, seconds: u64) -> Result<serde_json::Value> {
+        crate::application::services::capture::linux::listen_test(config, seconds)
     }
     fn display(&self, options: ViewerOptions) -> Result<()> {
         self.runtime.block_on(viewer::run(options))
@@ -114,7 +118,12 @@ impl NativeCommandHost for NativeCommands {
         provision::screen(enable)
     }
     fn update(&self, check_only: bool) -> Result<serde_json::Value> {
-        Ok(serde_json::to_value(provision::update(check_only)?)?)
+        Ok(match provision::update(check_only)? {
+            Some(status) => serde_json::to_value(status)?,
+            None => {
+                serde_json::json!({ "skipped": "Another FamBuddy install or update is running" })
+            }
+        })
     }
     fn verify(&self) -> Result<String> {
         provision::verify_installation()

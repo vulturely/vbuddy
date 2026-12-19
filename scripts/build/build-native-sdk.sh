@@ -12,7 +12,8 @@ fi
 destination=${1:-target/native-sdk}
 network=()
 if [[ -n "${VBUDDY_BUILD_NETWORK:-}" ]]; then network=(--network "$VBUDDY_BUILD_NETWORK"); fi
-docker buildx build "${network[@]}" --platform linux/arm64 \
+# Bash 3.2 (macOS) treats "${network[@]}" as unbound when the array is empty.
+docker buildx build ${network[@]+"${network[@]}"} --platform linux/arm64 \
   --file devices/fambuddy/raspberry-pi/build/Dockerfile --target native-export \
   --output "type=local,dest=$destination" .
 for library in libpiper.so libvosk.so; do

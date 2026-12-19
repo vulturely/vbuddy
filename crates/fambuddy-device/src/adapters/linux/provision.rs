@@ -228,16 +228,45 @@ impl crate::application::ports::update::UpdateHost for LinuxDeploymentHost {
         check_interrupted()
     }
 }
+/// The upgrade lock, or `None` while an install or another update holds it.
+fn upgrade_lock_unless_held(
+    installation: &crate::repositories::installation::InstallationRepository,
+) -> Result<Option<crate::repositories::installation::UpgradeLock>> {
+    match installation.upgrade_lock() {
+        Ok(lock) => Ok(Some(lock)),
+        Err(error)
+            if error
+                .downcast_ref::<std::io::Error>()
+                .is_some_and(|error| error.kind() == std::io::ErrorKind::WouldBlock) =>
+        {
+            Ok(None)
+        }
+        Err(error) => Err(error),
+    }
+}
 /// Root updater entrypoint: holds the upgrade lock for the whole check, download, wait
 /// and install, verifying releases against the release key built into this binary.
-pub fn update(check_only: bool) -> Result<crate::domain::update::UpdateStatus> {
+/// `None` when an install or another update holds the lock: that one installs the
+/// release itself, and the timer checks again later.
+pub fn update(check_only: bool) -> Result<Option<crate::domain::update::UpdateStatus>> {
+    update_installation(
+        &crate::repositories::installation::InstallationRepository::new(
+            InstallationPaths::default(),
+        ),
+        check_only,
+    )
+}
+/// `update` for one installation.
+fn update_installation(
+    installation: &crate::repositories::installation::InstallationRepository,
+    check_only: bool,
+) -> Result<Option<crate::domain::update::UpdateStatus>> {
     let _interrupt = UpgradeInterruptGuard::install()?;
-    let installation = crate::repositories::installation::InstallationRepository::new(
-        InstallationPaths::default(),
-    );
-    let _lock = installation.upgrade_lock()?;
+    let Some(_lock) = upgrade_lock_unless_held(installation)? else {
+        return Ok(None);
+    };
     let updater = crate::application::services::deployment::update::Updater {
-        installation: &installation,
+        installation,
         updates: &crate::repositories::update::FileUpdateRepository {
             paths: Default::default(),
         },
@@ -245,7 +274,7 @@ pub fn update(check_only: bool) -> Result<crate::domain::update::UpdateStatus> {
         key: crate::domain::update::RELEASE_PUBLIC_KEY,
         patience: Default::default(),
     };
-    updater.execute(check_only)
+    updater.execute(check_only).map(Some)
 }
 pub fn provision(options: &ProvisionOptions) -> Result<String> {
     let repository = crate::repositories::installation::InstallationRepository::new(

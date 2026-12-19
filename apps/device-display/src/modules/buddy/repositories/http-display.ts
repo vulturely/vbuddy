@@ -1,7 +1,13 @@
-import type { ScreenControl, WifiRequest } from "../domain/display";
+import type {
+  PairingRequest,
+  ScreenControl,
+  WifiRequest,
+} from "../domain/display";
 import type { DisplayRepository } from "../ports/display-repository";
 
 const MAX_PREVIEW_BYTES = 256 * 1024;
+/** The agent refuses to render a larger symbol than this. */
+const MAX_QR_BYTES = 16 * 1024;
 
 export class HttpDisplayRepository implements DisplayRepository {
   constructor(private readonly request: typeof fetch = fetch) {}
@@ -71,6 +77,39 @@ export class HttpDisplayRepository implements DisplayRepository {
       redirect: "error",
     });
     if (!response.ok) throw new Error("The Buddy could not do that");
+  }
+
+  async pairing(
+    token: string,
+    request: PairingRequest,
+  ): Promise<{ image: Blob; expiresAt: number } | { refusal: unknown }> {
+    const response = await this.request.call(globalThis, "/api/pairing", {
+      method: "POST",
+      headers: {
+        "X-Buddy-Display-Token": token,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify(request),
+      cache: "no-store",
+      credentials: "omit",
+      redirect: "error",
+    });
+    if (response.ok) {
+      if (response.headers.get("Content-Type") !== "image/png")
+        throw new Error("Invalid setup code");
+      const image = await response.blob();
+      if (image.size === 0 || image.size > MAX_QR_BYTES)
+        throw new Error("Invalid setup code");
+      return {
+        image,
+        expiresAt: Number(response.headers.get("X-Buddy-Setup-Expires-At")),
+      };
+    }
+    // Only a refusal carries a reason; anything else is the screen losing the agent.
+    if (response.status !== 409) throw new Error("Setup codes are unavailable");
+    const text = await response.text();
+    if (text.length > 1024) throw new Error("Setup reply exceeds limit");
+    return { refusal: JSON.parse(text) as unknown };
   }
 
   async wifi(token: string, request: WifiRequest): Promise<unknown> {

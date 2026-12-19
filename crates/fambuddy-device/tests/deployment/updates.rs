@@ -13,7 +13,7 @@ use fambuddy_device::{
 use ring::signature::{Ed25519KeyPair, KeyPair};
 use sha2::Digest;
 
-const API: &str = "https://api.github.com/repos/swavan/vbuddy/releases/latest";
+const API: &str = "https://api.github.com/repos/vulturely/vbuddy/releases/latest";
 const ARCHIVE_BYTES: &[u8] = b"signed release archive";
 
 struct Release {
@@ -24,7 +24,7 @@ struct Release {
     root: PathBuf,
 }
 fn url(tag: &str, name: &str) -> String {
-    format!("https://github.com/swavan/vbuddy/releases/download/{tag}/{name}")
+    format!("https://github.com/vulturely/vbuddy/releases/download/{tag}/{name}")
 }
 impl Release {
     fn updater(&self, attempts: u32) -> Updater<'_, Repository, FileUpdateRepository, Host> {
@@ -99,7 +99,7 @@ fn release() -> Release {
     for name in [
         "lib/libpiper.so",
         "lib/libvosk.so",
-        "share/espeak-ng-data/data",
+        "share/espeak-ng-data/phontab",
     ] {
         let path = application.join(name);
         fs::create_dir_all(path.parent().unwrap()).unwrap();

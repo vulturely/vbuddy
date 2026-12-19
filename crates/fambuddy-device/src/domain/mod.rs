@@ -5,6 +5,7 @@ pub mod display;
 pub mod hardware;
 pub mod local_ai;
 pub mod network;
+pub mod pairing;
 pub mod timers;
 pub mod update;
 pub mod volume;

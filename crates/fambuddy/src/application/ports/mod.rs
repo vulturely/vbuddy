@@ -4,6 +4,8 @@ use super::{contracts, models};
 pub mod administration;
 #[cfg(feature = "remote-relay")]
 pub mod approvals;
+#[cfg(feature = "remote-relay")]
+pub mod clock;
 pub mod configuration;
 pub mod local_ai;
 pub mod onboarding;

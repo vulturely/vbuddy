@@ -59,6 +59,22 @@ impl Gateway {
             .output
             .ok_or_else(|| "Missing gateway response".into())
     }
+    /// Mints a setup code for a parent standing at the screen. The reply carries a
+    /// one-use secret, so it is kept out of `command`'s shared output type.
+    pub async fn mint_setup_code(
+        &self,
+        request: wire::MintSetupCodeRequest,
+    ) -> crate::Result<wire::MintSetupCodeResponse> {
+        let mut request = self.authenticated(request);
+        request.set_timeout(Duration::from_secs(5));
+        Ok(self
+            .client
+            .clone()
+            .mint_setup_code(request)
+            .await
+            .map_err(coded)?
+            .into_inner())
+    }
     pub async fn speak(
         &self,
         request: wire::SpeakDeviceRequest,
@@ -91,6 +107,32 @@ pub fn refusal(status: tonic::Status) -> crate::Error {
             Box::new(tonic::Status::new(status.code(), "Screen PIN refused"))
         }
         _ => "Gateway denied request or unavailable".into(),
+    }
+}
+/// Keeps a refusal's code, and drops the hub's message, which is not written to be read
+/// off a screen. `refusal` cannot be reused here: it keeps only the two PIN codes, and a
+/// setup code has five outcomes a parent can act on differently.
+pub fn coded(status: tonic::Status) -> crate::Error {
+    Box::new(tonic::Status::new(status.code(), "Setup code refused"))
+}
+/// Why the hub refused to mint a setup code, as the screen says it.
+///
+/// Each code is a different thing for the parent to do, which is why the status is read
+/// rather than collapsed into one failure. `UNAVAILABLE` is the clock: a code minted
+/// against an uncorrected clock would expire wrongly, and waiting is the fix.
+pub fn setup_refusal(error: &crate::Error) -> crate::domain::pairing::SetupFailure {
+    use crate::domain::pairing::SetupFailure;
+    match error
+        .downcast_ref::<tonic::Status>()
+        .map(tonic::Status::code)
+    {
+        Some(tonic::Code::PermissionDenied) => SetupFailure::Pin,
+        Some(tonic::Code::ResourceExhausted) => SetupFailure::Locked,
+        Some(tonic::Code::Unavailable) => SetupFailure::Clock,
+        Some(tonic::Code::FailedPrecondition | tonic::Code::Unimplemented) => {
+            SetupFailure::Unavailable
+        }
+        _ => SetupFailure::Failed,
     }
 }
 /// The contract's `UpdateState` number; unknown numbers read as unknown.
@@ -180,6 +222,13 @@ impl crate::application::ports::runtime::gateway::GatewayPort for Gateway {
     ) -> crate::application::ports::runtime::gateway::Reply<wire::GatewayOutput> {
         let gateway = self.clone();
         Box::pin(async move { gateway.command(command).await })
+    }
+    fn mint_setup_code(
+        &self,
+        request: wire::MintSetupCodeRequest,
+    ) -> crate::application::ports::runtime::gateway::Reply<wire::MintSetupCodeResponse> {
+        let gateway = self.clone();
+        Box::pin(async move { gateway.mint_setup_code(request).await })
     }
     fn watch(
         &self,

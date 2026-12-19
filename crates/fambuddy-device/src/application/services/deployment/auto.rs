@@ -2,7 +2,9 @@
 //! the device needs, with speaker, microphone, camera, screen, Wi-Fi and on-device AI
 //! chosen from the detected hardware. Upgrades keep every installed setting unless the
 //! administrator asks to `--redetect` (or picks `--screen` / `--no-screen`).
-use super::{hardware, local_ai, models, provision, reading, screen, upgrade, verification};
+use super::{
+    hardware, local_ai, models, provision, reading, screen, sibling, upgrade, verification,
+};
 use crate::{
     application::ports::deployment::{
         ConfigurationRepository, DeploymentHost, DeploymentRepository, ModelRepository,
@@ -18,6 +20,8 @@ struct Installed {
     agent: Value,
     /// The installed capture camera, if any.
     camera: Option<String>,
+    /// Buddy or Sibling, from hub.env; an upgrade keeps it.
+    role: Role,
 }
 impl Installed {
     fn screen(&self) -> Option<u32> {
@@ -61,30 +65,71 @@ pub fn run<R: DeploymentRepository, H: DeploymentHost>(
         Some(Installed {
             agent: repository.json(&paths.root.join("agent.json"))?,
             camera,
+            role: sibling::installed(repository, &paths.root)?,
         })
     } else {
         None
     };
-    if installed.is_none() && options.provision.app_origin.is_empty() {
-        return Err("A new installation needs your parent app's address: add --app-origin https://<parent app>".into());
+    // The advertised one-command install carries no --app-origin, so a new FamBuddy
+    // pairs with Swavan's hosted parent app unless the administrator names another. An
+    // upgrade keeps the installed origin: empty here means "whatever is configured".
+    let app_origin = if installed.is_some() || !options.provision.app_origin.is_empty() {
+        options.provision.app_origin.clone()
+    } else {
+        DEFAULT_APP_ORIGIN.to_owned()
+    };
+    // Nothing is downloaded or installed yet: refuse an incomplete release here rather
+    // than after the models, with the device about to go down.
+    verification::require_speech_bundle(repository, &options.repo, installed.is_none())?;
+    let role = match &installed {
+        Some(installed) => installed.role.keep(options.provision.role)?,
+        None => options.provision.role.unwrap_or_default(),
+    };
+    let is_sibling = role == Role::Sibling;
+    if is_sibling && options.listening == Some(true) {
+        return Err("A Sibling has no microphone: --enable-listening is for a Buddy".into());
+    }
+    if is_sibling && options.screen == ScreenChoice::On {
+        return Err("A Sibling has no screen: --screen is for a Buddy".into());
     }
     let device = options.repo.join("target/release/fambuddy-device");
     if installed.is_some() {
         say(progress, "Existing FamBuddy found: upgrading it.")?;
-        verification::require_muted(host, &device, &paths.root.join("agent.json"))?;
+        // Installations from before boot start was enabled are stopped after a reboot.
+        let mut start = CommandSpec::new("systemctl").arg("start");
+        for service in role.boot() {
+            start = start.arg(*service);
+        }
+        host.run(&start)?;
+        // No parent mute needed: the upgrade stops capture itself, as the updater does.
+        // A Sibling has no agent to authenticate.
+        if !is_sibling {
+            verification::require_authenticated(host, &device, &paths.root.join("agent.json"))?;
+        }
     } else {
         say(progress, "No FamBuddy here yet: installing.")?;
+        if options.provision.app_origin.is_empty() {
+            say(
+                progress,
+                &format!("No parent app given: pairing with {DEFAULT_APP_ORIGIN}. Use --app-origin https://<parent app> for your own."),
+            )?;
+        }
     }
 
     say(progress, "Checking the hardware...")?;
     let assets = repository.display_bundle_available(&options.repo);
     let facts = hardware::detect(repository, host, &paths.system, assets)?;
+    if is_sibling {
+        sibling::require_hardware(&facts)?;
+    }
     let plan = plan(&facts, options.screen);
     let record = plan.record(&facts);
     let replace = installed.is_none() || options.redetect;
     let screen_chosen = options.screen != ScreenChoice::Auto;
     let before = installed.as_ref().and_then(Installed::screen);
-    let wanted = if replace || screen_chosen {
+    let wanted = if is_sibling {
+        false
+    } else if replace || screen_chosen {
         plan.screen.value
     } else {
         before.is_some()
@@ -92,7 +137,7 @@ pub fn run<R: DeploymentRepository, H: DeploymentHost>(
 
     // On-device AI where the hardware allows it (an upgrade keeps the installed choice
     // unless redetected) and the release carries the server. Its model comes first.
-    let ai_allowed = if replace {
+    let ai_allowed = if replace || is_sibling {
         plan.local_ai.value
     } else {
         installed
@@ -103,7 +148,7 @@ pub fn run<R: DeploymentRepository, H: DeploymentHost>(
     let (ai, ai_note) = if !ai_allowed {
         (None, None)
     } else if !local_ai::in_release(repository, &options.repo) {
-        (None, Some("this release has no on-device AI server"))
+        (None, Some(sibling::NO_SERVER))
     } else {
         say(
             progress,
@@ -116,16 +161,19 @@ pub fn run<R: DeploymentRepository, H: DeploymentHost>(
                 }),
                 None,
             ),
-            Err(_) => (
-                None,
-                Some("its model could not be downloaded and verified; run the installer again"),
-            ),
+            Err(_) => (None, Some(sibling::NO_MODEL)),
         }
     };
+    // A Sibling exists for its on-device AI: nothing is installed or changed without it.
+    if let (true, None) = (is_sibling, ai) {
+        return Err(sibling::unavailable(ai_note.unwrap_or(sibling::NO_SERVER)));
+    }
 
     // Reading with the camera wherever capture has a camera: the detected one, or on an
     // upgrade the installed one. Its packages come before anything is stopped.
-    let camera = if replace {
+    let camera = if is_sibling {
+        None
+    } else if replace {
         plan.camera.value.clone()
     } else {
         installed.as_ref().and_then(|i| i.camera.clone())
@@ -153,7 +201,8 @@ pub fn run<R: DeploymentRepository, H: DeploymentHost>(
         models::download_voice(repository, host, &voice)?;
         voice
     };
-    if installed.is_none() {
+    // A Sibling never listens: it needs no speech recognition models.
+    if installed.is_none() && !is_sibling {
         models::install_models(repository, host, &options.repo.join("models"))?;
     }
 
@@ -168,7 +217,11 @@ pub fn run<R: DeploymentRepository, H: DeploymentHost>(
     let settings = HardwareSettings {
         speaker: plan.speaker.value.clone(),
         microphone: plan.microphone.value.clone(),
-        camera: plan.camera.value.clone(),
+        camera: if is_sibling {
+            None
+        } else {
+            plan.camera.value.clone()
+        },
         display,
         local_ai: plan.local_ai.value,
         ai,
@@ -181,13 +234,33 @@ pub fn run<R: DeploymentRepository, H: DeploymentHost>(
         None => {
             say(progress, "Installing FamBuddy...")?;
             let mut provision = options.provision.clone();
+            provision.app_origin = app_origin.clone();
             provision.hardware = Some(settings.clone());
+            provision.role = Some(role);
             provision::install_system(repository, host, &options.repo, &provision)
-                .map(|_| "installed".to_owned())
+                .map(|_| ("installed".to_owned(), vec![]))
         }
         Some(_) => {
             say(progress, "Upgrading FamBuddy...")?;
-            upgrade::upgrade(
+            // Someone runs this at the device, so the home network it moved to is trusted
+            // too, as on a fresh install; `--lan` still chooses exactly.
+            let networks = if options.networks.is_empty() {
+                let (networks, moved) = super::network::followed_networks(
+                    repository,
+                    host,
+                    options.provision.interface.as_deref(),
+                )?;
+                if let Some(network) = moved {
+                    say(
+                        progress,
+                        &format!("FamBuddy is now on home network {network}; allowing it too."),
+                    )?;
+                }
+                networks
+            } else {
+                options.networks.clone()
+            };
+            upgrade::upgrade_stopping_capture(
                 repository,
                 host,
                 &UpgradeOptions {
@@ -196,15 +269,21 @@ pub fn run<R: DeploymentRepository, H: DeploymentHost>(
                     device_binary: device,
                     models,
                     app_origin: options.provision.app_origin.clone(),
-                    networks: options.networks.clone(),
+                    networks,
                     media: options.provision.media.clone(),
                     hardware: Some(settings.clone()),
+                    role: Some(role),
                 },
             )
-            .map(|outcome| format!("upgraded (backup: {})", outcome.backup.display()))
+            .map(|outcome| {
+                (
+                    format!("upgraded (backup: {})", outcome.backup.display()),
+                    outcome.devices,
+                )
+            })
         }
     };
-    let outcome = match result {
+    let (outcome, devices) = match result {
         Ok(outcome) => outcome,
         Err(error) => {
             // The installation or upgrade was undone; so is a screen set up for it.
@@ -217,12 +296,17 @@ pub fn run<R: DeploymentRepository, H: DeploymentHost>(
     if display.is_none() && before.is_some() {
         screen::remove(repository, host)?;
     }
-    if display.is_some() != before.is_some() {
+    // The screen login restarts whenever a screen is shown or was: it turns the screen on
+    // or off, and an upgrade's screen runs the new viewer and screen app.
+    if display.is_some() || before.is_some() {
         screen::restart_login(host)?;
     }
     // Signed updates (docs/updates.md): nothing installs unless a parent asks or turns
     // automatic updates on.
-    if ConfigurationRepository::exists(repository, &paths.units.join(upgrade::UPDATER[1])) {
+    // A Sibling has no updater: the agent drives it. It upgrades by running this again.
+    if !is_sibling
+        && ConfigurationRepository::exists(repository, &paths.units.join(upgrade::UPDATER[1]))
+    {
         host.run(&CommandSpec::new("systemctl").arg("daemon-reload"))?;
         host.run(
             &CommandSpec::new("systemctl")
@@ -233,13 +317,25 @@ pub fn run<R: DeploymentRepository, H: DeploymentHost>(
         )?;
     }
     // The on-device AI service starts now (and at boot), or stops where it is not wanted.
-    if ai.is_some()
-        || ConfigurationRepository::exists(
-            repository,
-            &paths.units.join(crate::domain::local_ai::UNIT),
-        )
+    // A new Sibling's install already started it.
+    let fresh_sibling = is_sibling && installed.is_none();
+    if !fresh_sibling
+        && (ai.is_some()
+            || ConfigurationRepository::exists(
+                repository,
+                &paths.units.join(crate::domain::local_ai::UNIT),
+            ))
     {
         local_ai::activate(host, ai)?;
+    }
+    // Only the administrator's explicit flag turns the microphone service on or off.
+    match options.listening {
+        Some(true) => upgrade::enable_listening(repository, host, &options.repo)?,
+        Some(false) => upgrade::disable_listening(repository, host)?,
+        None => {}
+    }
+    if let (true, Some(server)) = (is_sibling, ai) {
+        return Ok(sibling::summary(&facts, &outcome, server));
     }
     // What agent.json now holds: the same merge the install and upgrade applied.
     let mut after = installed
@@ -259,6 +355,8 @@ pub fn run<R: DeploymentRepository, H: DeploymentHost>(
         ai,
         ai_note,
         reading: camera.is_some().then_some(reading_ready),
+        listening: options.listening,
+        devices,
     }))
 }
 /// What the run did, for the person at the terminal.
@@ -275,6 +373,10 @@ struct Report<'a> {
     ai_note: Option<&'a str>,
     /// With a camera: whether the text reader for it is ready.
     reading: Option<bool>,
+    /// What `--enable-listening` or `--disable-listening` did, if given.
+    listening: Option<bool>,
+    /// Kept sound devices the upgrade moved off a card number.
+    devices: Vec<String>,
 }
 fn summary(report: Report<'_>) -> String {
     let Report {
@@ -375,8 +477,15 @@ fn summary(report: Report<'_>) -> String {
             changed.join("; ")
         ));
     }
-    lines.push(
-        "Listening and the camera stay off until a parent pairs Buddy and turns them on (docs/fambuddy-pi-security.md).".into(),
-    );
+    for device in &report.devices {
+        lines.push(format!(
+            "Sound device kept by card number, which changes when cards are renumbered: {device}."
+        ));
+    }
+    lines.push(match report.listening {
+        Some(true) => "  Listening:         on (turned on with --enable-listening; Buddy listens only while a parent has listening on in the app)".into(),
+        Some(false) => "  Listening:         off (turned off with --disable-listening; --enable-listening turns it on)".into(),
+        None => "Listening and the camera stay off until a parent pairs Buddy and turns them on, and the microphone service runs only after --enable-listening (docs/fambuddy-pi-security.md).".into(),
+    });
     lines.join("\n")
 }

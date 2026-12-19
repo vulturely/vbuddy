@@ -7,6 +7,7 @@
     onVolume,
     onTheme,
     onWifi,
+    onPair,
   }: {
     model: BuddyViewModel;
     onMute: () => Promise<void>;
@@ -14,6 +15,7 @@
     onVolume: (level: number) => Promise<void>;
     onTheme: (theme: Theme) => Promise<void>;
     onWifi: () => void;
+    onPair: () => void;
   } = $props();
   const online = $derived(model.network.internet === "full");
   const wifiLabel = $derived(
@@ -119,6 +121,9 @@
     class:down={!online && model.network.internet !== "unknown"}
     aria-label={`Wi-Fi: ${wifiLabel}`}
     onclick={onWifi}>{wifiLabel}</button
+  >
+  <button type="button" class="control" disabled={offline} onclick={onPair}
+    >Pair a phone</button
   >
   <button
     type="button"

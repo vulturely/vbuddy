@@ -5,7 +5,14 @@
   import Controls from "./Controls.svelte";
   import Clock from "./Clock.svelte";
   import WifiPanel from "./WifiPanel.svelte";
-  import type { JoinResult, Theme, WifiNetwork } from "../domain/display";
+  import PairingPanel from "./PairingPanel.svelte";
+  import type {
+    JoinResult,
+    SetupKind,
+    SetupResult,
+    Theme,
+    WifiNetwork,
+  } from "../domain/display";
   const idle = () => Promise.resolve();
   const {
     model,
@@ -15,6 +22,8 @@
     onTheme = idle,
     onScan = () => Promise.resolve([]),
     onJoin = () => Promise.resolve({ ok: false, reason: "failed" }),
+    onCode = () => Promise.resolve({ ok: false, reason: "failed" }),
+    onCodeClosed = () => {},
     now,
   }: {
     model: BuddyViewModel;
@@ -28,9 +37,12 @@
       password: string | null,
       pin: string,
     ) => Promise<JoinResult>;
+    onCode?: (kind: SetupKind, pin: string) => Promise<SetupResult>;
+    onCodeClosed?: () => void;
     now?: () => Date;
   } = $props();
   let wifiOpen = $state(false);
+  let pairOpen = $state(false);
   /** Swiping left shows the clock; swiping right comes back to Buddy. */
   let page = $state<"buddy" | "clock">("buddy");
   let start: number | null = null;
@@ -101,6 +113,7 @@
       {onVolume}
       {onTheme}
       onWifi={() => (wifiOpen = true)}
+      onPair={() => (pairOpen = true)}
     />
     <nav class="pages" aria-label="Screens">
       <button
@@ -123,6 +136,16 @@
       {onScan}
       {onJoin}
       onClose={() => (wifiOpen = false)}
+    />
+  {/if}
+  {#if pairOpen}
+    <PairingPanel
+      network={model.network}
+      {onCode}
+      onClose={() => {
+        pairOpen = false;
+        onCodeClosed();
+      }}
     />
   {/if}
 </div>

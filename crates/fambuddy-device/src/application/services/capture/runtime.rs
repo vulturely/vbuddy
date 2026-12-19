@@ -1,7 +1,10 @@
 use crate::{
     application::{
         ports::runtime::{CaptureHost, MicrophoneInput, RecognizerInput, Speaker},
-        services::capture::{recognize, WakeSession},
+        services::{
+            capture::{recognize, WakeSession},
+            enrollment,
+        },
     },
     domain::configuration::Configuration,
 };
@@ -20,11 +23,21 @@ pub fn run(
     let mut current = Value::Null;
     let mut refreshed = host.now() - Duration::from_secs(1);
     let mut utterance = host.now();
+    // The parent's enrollment request this process last acted on: each is answered once.
+    let mut enrolled: Option<String> = None;
     while host.running() {
         let step = (|| -> crate::Result<()> {
             if host.now().saturating_duration_since(refreshed) >= Duration::from_millis(250) {
                 current = host.request(&json!({"action":"settings"}))?;
                 refreshed = host.now();
+            }
+            if let Some(request) = enrollment::requested(&current, enrolled.as_deref()) {
+                microphone = None;
+                wake.reset();
+                enrolled = Some(request.clone());
+                enrollment::answer(host, recognizer, &request)?;
+                refreshed = host.now() - Duration::from_secs(1);
+                return Ok(());
             }
             if !allowed(&current) {
                 microphone = None;

@@ -14,11 +14,13 @@ pub mod configuration;
 pub(crate) mod credentials;
 mod device;
 mod dispatch;
+mod homework;
 mod hub;
 mod licensing;
 mod local_ai;
 #[cfg(feature = "remote-relay")]
 mod onboarding;
+pub(crate) mod pairing;
 mod parent;
 pub(super) mod policies;
 mod reading;

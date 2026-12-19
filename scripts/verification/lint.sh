@@ -10,7 +10,7 @@ done
 cargo run --locked -p fambuddy-quality -- coding-rules
 cargo fmt --all -- --check
 # These standalone programs are compiled by integration tests, outside Cargo targets.
-rustfmt --edition 2021 --check crates/fambuddy-device/tests/fixtures/*.rs crates/fambuddy-quality/tests/fixtures/*.rs
+rustfmt --edition 2021 --check crates/fambuddy-device/tests/fixtures/*.rs
 cargo clippy --workspace --all-targets --all-features -- -D warnings
 shell_files=()
 web_files=()

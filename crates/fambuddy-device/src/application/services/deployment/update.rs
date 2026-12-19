@@ -15,9 +15,6 @@ use crate::{
 };
 use std::{path::Path, time::Duration};
 
-/// Optional services that capture or show capture; stopped for the swap and restarted
-/// afterwards if they were running. The indicator starts before capture, which needs it.
-const LISTENING: [&str; 2] = ["fambuddy-indicator.service", "fambuddy-capture.service"];
 /// The kiosk screen's login, restarted so it runs the new screen binary.
 const SCREEN: &str = "getty@tty1.service";
 const SCREEN_DROPIN: &str = "getty@tty1.service.d/buddy-screen.conf";
@@ -307,7 +304,8 @@ impl<D: DeploymentRepository, U: UpdateRepository, H: UpdateHost> Updater<'_, D,
             state: UpdateState::Installing,
             ..status.clone()
         })?;
-        let running = LISTENING
+        // Stopped for the swap and restarted afterwards if they were running.
+        let running = upgrade::LISTENING
             .into_iter()
             .filter(|service| self.active(service))
             .collect::<Vec<_>>();
@@ -338,6 +336,7 @@ impl<D: DeploymentRepository, U: UpdateRepository, H: UpdateHost> Updater<'_, D,
                     networks: vec![],
                     media: MediaOptions::default(),
                     hardware: None,
+                    role: None,
                 },
             )
         });

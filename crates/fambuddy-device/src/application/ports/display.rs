@@ -32,4 +32,13 @@ pub trait DisplayPort: Send + Sync {
         &self,
         join: crate::domain::network::WifiJoin,
     ) -> std::result::Result<(), crate::domain::network::JoinFailure>;
+    /// Mints a one-use setup code once the hub accepts the screen PIN, rendered as the
+    /// QR a parent scans. The code itself never comes back here.
+    fn setup_code(
+        &self,
+        request: crate::domain::pairing::SetupRequest,
+    ) -> std::result::Result<
+        crate::domain::pairing::SetupDisplay,
+        crate::domain::pairing::SetupFailure,
+    >;
 }

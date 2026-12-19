@@ -93,7 +93,7 @@ impl Bridge {
         if !self.capture_allowed(now)
             || self.talk.is_some()
             || self.authorized_playback.is_some()
-            || !self.voices.iter().any(|v| v.id == speaker)
+            || !self.known_speaker(speaker)
         {
             return false;
         }
@@ -119,8 +119,10 @@ impl Bridge {
         self.authorized_playback = None;
         self.voices.clear();
     }
+    /// An enrolled voice, or speech whose voice matched none clearly: the hub treats that
+    /// speaker as a child, so it can ask but never as a parent.
     pub fn known_speaker(&self, id: &str) -> bool {
-        self.voices.iter().any(|speaker| speaker.id == id)
+        id == super::capture::UNRECOGNIZED || self.voices.iter().any(|speaker| speaker.id == id)
     }
 }
 

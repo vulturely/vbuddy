@@ -17,6 +17,22 @@ pub struct RemoteRequest {
     pub watch: bool,
     #[serde(default)]
     pub media: Option<RemoteMedia>,
+    /// Homework from the device's on-device AI, away from home (`GenerateHomework` on
+    /// the home network). It travels with a `list` of the bound family as its command.
+    #[serde(default)]
+    pub homework: Option<RemoteHomework>,
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RemoteHomework {
+    pub device: Uuid,
+    pub subject: String,
+    pub topic: String,
+    #[serde(default)]
+    pub context: String,
+    #[serde(default)]
+    pub grade: String,
+    pub question_count: u32,
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -39,6 +55,10 @@ fn validate(command: &ParentCommand, binding: &Binding) -> Result<(), Error> {
         | ParentCommand::Edit { device, .. }
         | ParentCommand::Revise { device, .. }
         | ParentCommand::LabelVoice { device, .. }
+        | ParentCommand::RemoveVoice { device, .. }
+        | ParentCommand::Rename { device, .. }
+        | ParentCommand::EnrollVoice { device, .. }
+        | ParentCommand::ConfigureScreen { device, .. }
         | ParentCommand::InstallLicense { device, .. }
         | ParentCommand::ConfigureAiMode { device, .. }
         | ParentCommand::AskCloud { device, .. }
@@ -47,7 +67,8 @@ fn validate(command: &ParentCommand, binding: &Binding) -> Result<(), Error> {
         | ParentCommand::Announce { device, .. }
         | ParentCommand::Ask { device, .. }
         | ParentCommand::Revoke { device } => *device == binding.device,
-        ParentCommand::Logout {} => true,
+        ParentCommand::Logout {} | ParentCommand::ListPhones {} => true,
+        ParentCommand::RevokePhone { .. } => true,
         ParentCommand::SaveProvider { device, .. } => *device == binding.device,
         ParentCommand::Talk { device, pcm, .. } => *device == binding.device && pcm.is_none(),
         ParentCommand::StopTalk { device, .. } => *device == binding.device,
@@ -81,6 +102,10 @@ pub async fn execute(
     request: RemoteRequest,
 ) -> Result<(Output, Option<String>), Error> {
     hub.remote_parent(&request.token, parent).await?;
+    if request.homework.is_some() {
+        // Homework has its own path (`homework`) so it never holds up other commands.
+        return Err(Error::Invalid);
+    }
     validate(&request.command, binding)?;
     if let Some(media) = request.media {
         if request.watch
@@ -128,6 +153,35 @@ pub async fn execute(
     let watch = request.watch.then(|| request.token.clone());
     let output = hub.parent(&request.token, request.command).await?;
     Ok((scope(output, binding), watch))
+}
+/// Homework written by the bound device's on-device AI for a paired parent. It is never
+/// stored, spoken or shown on the device, exactly as on the home network.
+pub async fn homework(
+    hub: &Hub,
+    parent: Uuid,
+    binding: &Binding,
+    request: RemoteRequest,
+) -> Result<crate::domain::homework::Draft, Error> {
+    hub.remote_parent(&request.token, parent).await?;
+    let homework = request.homework.ok_or(Error::Invalid)?;
+    let paired_list =
+        matches!(request.command, ParentCommand::List { family } if family == binding.family);
+    if !paired_list || request.watch || request.media.is_some() || homework.device != binding.device
+    {
+        return Err(Error::Forbidden);
+    }
+    hub.generate_homework(
+        &request.token,
+        homework.device,
+        crate::domain::homework::Request {
+            subject: homework.subject,
+            topic: homework.topic,
+            context: homework.context,
+            grade: homework.grade,
+            question_count: homework.question_count,
+        },
+    )
+    .await
 }
 pub async fn snapshot(
     hub: &Hub,

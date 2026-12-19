@@ -40,6 +40,9 @@ fn device_credentials_revisions_and_cancellation_are_isolated_with_legacy_fallba
         ai_mode: Default::default(),
         provider_configured: false,
         wake_word: "hey buddy".into(),
+        screen: Default::default(),
+        name: String::new(),
+        enrollment: None,
     };
     let first = device(first);
     let second = device(second);
@@ -152,6 +155,9 @@ fn changing_provider_cancels_pending_turns_including_switch_to_parent_device_ai(
         ai_mode: Default::default(),
         provider_configured: false,
         wake_word: "hey buddy".into(),
+        screen: Default::default(),
+        name: String::new(),
+        enrollment: None,
     };
     let keyed = configuration("keyed");
     let transaction = store.begin().unwrap();
@@ -237,6 +243,9 @@ fn stored_vulture_providers_move_to_parent_device_ai_on_open() {
         ai_mode: Default::default(),
         provider_configured: false,
         wake_word: "hey buddy".into(),
+        screen: Default::default(),
+        name: String::new(),
+        enrollment: None,
     };
     let (stored, config, destination) = provider(&store.db, &device, None).unwrap();
     assert_eq!(stored, revision);

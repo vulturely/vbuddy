@@ -48,6 +48,35 @@ fn upgrade_signals_cancel_command_and_permit_rollback_commands() {
                 .success
         );
     }
+    // An interruption that arrives after the command exited, while a detached
+    // descendant still holds its output open, still fails the step: the upgrade
+    // restores instead of acting on the result. The command exits only once its
+    // descendant is in its own session, out of reach of the command's process group.
+    let directory = tempfile::tempdir().unwrap();
+    let ready = directory.path().join("ready");
+    let fifo = std::ffi::CString::new(ready.to_str().unwrap()).unwrap();
+    assert_eq!(unsafe { libc::mkfifo(fifo.as_ptr(), 0o600) }, 0);
+    let sender = thread::spawn(|| {
+        thread::sleep(Duration::from_millis(300));
+        interrupted(libc::SIGTERM);
+    });
+    let error = LinuxDeploymentHost
+        .run(
+            &CommandSpec::new("sh")
+                .arg("-c")
+                .arg(r#"setsid sh -c 'echo > "$0"; exec sleep 2' "$1" & read _ < "$1""#)
+                .arg("sh")
+                .arg(ready.to_str().unwrap()),
+        )
+        .unwrap_err();
+    sender.join().unwrap();
+    assert!(error.to_string().contains("interrupted"), "{error}");
+    assert!(
+        LinuxDeploymentHost
+            .run(&CommandSpec::new("true"))
+            .unwrap()
+            .success
+    );
 }
 
 #[test]
@@ -129,18 +158,71 @@ fn updater_waits_end_on_interruption_and_a_held_upgrade_lock_stops_it_before_any
     interrupted(libc::SIGTERM);
     assert!(LinuxDeploymentHost.pause(Duration::from_secs(60)).is_err());
     INTERRUPTED.store(false, std::sync::atomic::Ordering::Release);
-    // An upgrade in progress holds the lock (or, without root, it cannot be taken):
-    // either way the updater stops before it touches the network.
-    let _held = crate::repositories::installation::InstallationRepository::new(
+    // An upgrade in progress holds the lock, and the updater skips without failing (or,
+    // without root, the lock cannot be taken): either way it stops before it touches the
+    // network.
+    let held = crate::repositories::installation::InstallationRepository::new(
         InstallationPaths::default(),
     )
     .upgrade_lock();
     for check_only in [true, false] {
-        assert!(update(check_only).is_err());
-        assert!(super::super::commands::NativeCommands::new()
-            .and_then(|host| {
-                crate::application::ports::commands::NativeCommandHost::update(&host, check_only)
-            })
-            .is_err());
+        let result = update(check_only);
+        assert!(matches!(result, Ok(None)) && held.is_ok() || result.is_err() && held.is_err());
+        let output = super::super::commands::NativeCommands::new().and_then(|host| {
+            crate::application::ports::commands::NativeCommandHost::update(&host, check_only)
+        });
+        match output {
+            Ok(output) => assert!(held.is_ok() && output["skipped"].is_string()),
+            Err(_) => assert!(held.is_err()),
+        }
     }
+}
+
+#[test]
+fn the_updater_skips_while_another_install_holds_the_lock_and_fails_when_it_cannot_lock() {
+    // The updater installs interruption handlers, so it runs in a child copy of this
+    // test, away from the other tests' signals.
+    const MARKER: &str = "FAMBUDDY_TEST_UPDATE_LOCK";
+    if std::env::var_os(MARKER).is_none() {
+        let output = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "adapters::linux::provision::tests::the_updater_skips_while_another_install_holds_the_lock_and_fails_when_it_cannot_lock",
+                "--nocapture",
+            ])
+            .env(MARKER, "1")
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success() && stdout.contains("1 passed"),
+            "{stdout}{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        return;
+    }
+    let directory = tempfile::tempdir().unwrap();
+    let installation = |lock: std::path::PathBuf| {
+        crate::repositories::installation::InstallationRepository::new(InstallationPaths {
+            lock,
+            ..InstallationPaths::default()
+        })
+    };
+    let repository = installation(directory.path().join("upgrade.lock"));
+    let held = upgrade_lock_unless_held(&repository).unwrap();
+    assert!(held.is_some());
+    // An install or another update has it: skip, so the timer checks again later,
+    // before anything is checked or downloaded.
+    assert!(upgrade_lock_unless_held(&repository).unwrap().is_none());
+    for check_only in [true, false] {
+        assert!(update_installation(&repository, check_only)
+            .unwrap()
+            .is_none());
+    }
+    drop(held);
+    assert!(upgrade_lock_unless_held(&repository).unwrap().is_some());
+    // A lock that cannot be taken at all is an error, not a skip.
+    let missing = installation(directory.path().join("missing/upgrade.lock"));
+    assert!(upgrade_lock_unless_held(&missing).is_err());
+    assert!(update_installation(&missing, true).is_err());
 }

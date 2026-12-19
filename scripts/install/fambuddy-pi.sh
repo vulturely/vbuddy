@@ -2,8 +2,11 @@
 # Install or upgrade FamBuddy on a Raspberry Pi with one command
 # (docs/platform-build-deploy.md#install-on-any-raspberry-pi):
 #
-#   curl -fsSL https://github.com/swavan/vbuddy/releases/latest/download/fambuddy-pi.sh \
-#     | sudo bash -s -- --app-origin https://<parent app>
+#   curl -fsSL https://github.com/vulturely/vbuddy/releases/latest/download/fambuddy-pi.sh \
+#     | sudo bash
+#
+# A new install pairs with Swavan's parent app unless `--app-origin https://<parent app>`
+# names another one; an upgrade keeps the address it was installed with.
 #
 # This script only checks that the Pi can run FamBuddy, downloads and verifies a
 # release, and hands over to the Rust installer (`fambuddy-device install-system
@@ -13,7 +16,7 @@
 # 6 missing tools or disk space, 7 download or verification failed; anything else
 # comes from the Rust installer.
 set -euo pipefail
-readonly REPOSITORY=swavan/vbuddy
+readonly REPOSITORY=vulturely/vbuddy
 readonly ARCHIVE=vbuddy-raspberry-pi-aarch64.tar.gz
 # Must equal RELEASE_PUBLIC_KEY in crates/fambuddy-device/src/domain/update.rs (a test
 # checks). The placeholder means releases are not signed yet: SHA-256 only.
@@ -29,11 +32,18 @@ Usage: fambuddy-pi.sh [--version vX.Y.Z | --local DIR] [options]
 Installs FamBuddy, or upgrades the FamBuddy already on this Pi.
   --version vX.Y.Z      install that release instead of the latest
   --local DIR           install a local build (DIR holds the archive and SHA256SUMS)
-  --app-origin URL      your parent app's HTTPS address (needed for a new install)
+  --app-origin URL      your parent app's HTTPS address; a new install without one
+                        pairs with Swavan's app at https://vulture.swavan.com, and an
+                        upgrade keeps the address it was installed with
   --screen, --no-screen turn the Buddy screen on or off instead of detecting it
   --redetect            on upgrade, choose speaker, microphone, camera and screen
                         again from the hardware (otherwise your settings are kept)
   --interface NAME      the network to use when several are connected
+  --enable-listening    turn on the microphone service (wake word, questions, camera)
+                        now and at boot; Buddy still listens only while a parent allows it
+  --disable-listening   turn the microphone service off now and at boot
+  --role sibling        install a Sibling: a headless Buddy with only the hub and
+                        on-device AI (needs 4 GB); upgrades keep the installed role
 Other options are passed to the installer (see docs/platform-build-deploy.md).
 EOF
 }
@@ -163,6 +173,16 @@ main() {
   # Public release paths must be traversable for the agent's upgrade preflight,
   # including when the administrator uses a restrictive umask.
   chmod 755 "$bundle" "$bundle/target" "$bundle/target/release" "$bundle/target/release/fambuddy-device"
+  # A release carries its native speech bundle. Refuse an incomplete one now, before apt
+  # installs anything and before the Rust installer downloads models. A release carrying
+  # no bundle at all is an older one: an upgrade may keep the installed libraries, and
+  # the Rust installer decides that (docs/platform-build-deploy.md).
+  if [[ -d "$bundle/target/native" ]]; then
+    for asset in lib/libpiper.so lib/libvosk.so share/espeak-ng-data/phontab; do
+      [[ -e "$bundle/target/native/$asset" ]] ||
+        fail 7 "This release is missing target/native/$asset; download it again."
+    done
+  fi
   echo 'Installing system packages...'
   sh "$bundle/devices/fambuddy/linux/scripts/install/bootstrap-system.sh" </dev/null
   status=0

@@ -11,6 +11,143 @@ use std::sync::{
     Arc,
 };
 use uuid::Uuid;
+/// A parent using the app must not be signed out on a schedule: the window is an
+/// idle timeout, and every command restarts it. Before this, the session
+/// lapsed at a fixed time, the app deleted it, and the FamBuddy disappeared from
+/// the family's device list with no explanation.
+#[tokio::test]
+async fn a_parent_command_renews_the_apps_idle_timeout() {
+    use crate::{application::repository::Repository, domain::session};
+    let f = fixture().await;
+    // A second handle on the same encrypted database, to read what the hub wrote.
+    let mut side = store::Store::open(&f.dir.path().join("home.db"), &[7; 32]).unwrap();
+    let now = chrono::Utc::now().timestamp_millis();
+    // An eighth of the window left, as it would be after weeks away from home.
+    let nearly_up = now + session::LIFETIME_MS / 8;
+    {
+        let tx = side.begin().unwrap();
+        let parent = tx.parent(&f.parent).unwrap();
+        tx.renew_parent(parent.id, nearly_up).unwrap();
+        tx.commit().unwrap();
+    }
+
+    f.hub
+        .parent(&f.parent, ParentCommand::List { family: f.family })
+        .await
+        .unwrap();
+
+    let tx = side.begin().unwrap();
+    let renewed = tx.parent(&f.parent).unwrap().expires.unwrap();
+    tx.commit().unwrap();
+    assert!(
+        renewed > nearly_up,
+        "the idle timeout should have moved out from {nearly_up} but is {renewed}"
+    );
+    assert!(
+        renewed >= now + session::LIFETIME_MS - 60_000,
+        "a renewed session should hold a full window, got {renewed}"
+    );
+}
+
+/// A parent whose phone is lost ends that one session from another phone. Revoking every
+/// phone was the only remedy before this, which signed the whole family out and took
+/// away-from-home access with it.
+#[tokio::test]
+async fn a_parent_revokes_one_phone_and_the_rest_stay_signed_in() {
+    let f = fixture().await;
+
+    let listed = f
+        .hub
+        .parent(&f.parent, ParentCommand::ListPhones {})
+        .await
+        .unwrap();
+    assert_eq!(
+        listed.phones.len(),
+        2,
+        "both paired phones should be listed"
+    );
+    let mine = listed
+        .phones
+        .iter()
+        .filter(|phone| phone.current)
+        .collect::<Vec<_>>();
+    assert_eq!(mine.len(), 1, "exactly one session is the caller's own");
+    let lost = listed
+        .phones
+        .iter()
+        .find(|phone| !phone.current)
+        .expect("the other phone should be listed");
+    assert!(
+        lost.paired.is_some() && lost.seen.is_some(),
+        "a phone paired by this hub should carry both moments"
+    );
+
+    f.hub
+        .parent(&f.parent, ParentCommand::RevokePhone { phone: lost.id })
+        .await
+        .unwrap();
+
+    // The revoked phone has lost its authority, and says so the same way any
+    // unpaired caller does.
+    assert!(matches!(
+        f.hub
+            .parent(&f.other_parent, ParentCommand::List { family: f.family })
+            .await,
+        Err(Error::Forbidden)
+    ));
+
+    // The phone that did the revoking is untouched, and now the only one listed.
+    let left = f
+        .hub
+        .parent(&f.parent, ParentCommand::ListPhones {})
+        .await
+        .unwrap();
+    assert_eq!(left.phones.len(), 1);
+    assert!(left.phones[0].current);
+}
+
+/// A phone cannot be revoked out of another household: the family comes from the
+/// caller's own token, never from the request.
+#[tokio::test]
+async fn a_revoke_cannot_reach_another_familys_phone() {
+    let f = fixture().await;
+    // Another household's session, in this same database, so that the family is the
+    // only thing standing between the caller and it.
+    let outsider = Uuid::new_v4();
+    {
+        let store = store::Store::open(&f.dir.path().join("home.db"), &[7; 32]).unwrap();
+        store
+            .db
+            .execute(
+                "INSERT INTO phones(id,family,token_hash,expires,paired,seen)
+                 VALUES(?1,?2,?3,?4,?5,?5)",
+                params![
+                    outsider.to_string(),
+                    Uuid::new_v4().to_string(),
+                    format!("outsider:{outsider}"),
+                    chrono::Utc::now().timestamp_millis() + crate::domain::session::LIFETIME_MS,
+                    chrono::Utc::now().timestamp_millis()
+                ],
+            )
+            .unwrap();
+    }
+
+    assert!(matches!(
+        f.hub
+            .parent(&f.parent, ParentCommand::RevokePhone { phone: outsider })
+            .await,
+        Err(Error::Invalid)
+    ));
+
+    // And this family is still whole.
+    let listed = f
+        .hub
+        .parent(&f.parent, ParentCommand::ListPhones {})
+        .await
+        .unwrap();
+    assert_eq!(listed.phones.len(), 2);
+}
+
 struct Fake(AtomicUsize);
 #[async_trait]
 impl Provider for Fake {
@@ -784,10 +921,15 @@ async fn pushed_playback_authority_is_single_claim_and_revokes_on_mute() {
 }
 
 #[cfg(feature = "remote-relay")]
-mod remote;
+pub(crate) mod remote;
 
 mod approvals;
+mod buddies;
 mod captions;
+mod certificate;
+mod conversation;
+mod enrollment;
+mod homework;
 mod licensing;
 mod local_ai;
 mod media;
@@ -795,6 +937,7 @@ mod media;
 mod notices;
 #[cfg(feature = "remote-relay")]
 mod onboarding;
+mod pairing;
 mod screen_pin;
 mod updates;
 

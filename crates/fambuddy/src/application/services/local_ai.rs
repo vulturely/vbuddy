@@ -2,9 +2,11 @@
 //! hub is then given an adapter), answering only while its health check passes, and used
 //! only for devices whose license includes On-device AI.
 use super::{models::Device, Hub};
+use crate::domain::ai_status::LocalStatus;
 use crate::{
     application::ports::local_ai::{LocalAi, LocalPrompt},
     domain::{
+        homework,
         license::Feature,
         local_ai::{Task, STORY_TIME_BUDGET, TIME_BUDGET},
     },
@@ -16,17 +18,26 @@ use std::sync::{
 use tokio::sync::Semaphore;
 use uuid::Uuid;
 
+/// One approved request for the on-device AI, with the conversation it continues.
+pub(super) struct LocalQuestion<'a> {
+    pub text: &'a str,
+    pub task: Task,
+    pub history: &'a [crate::domain::conversation::Exchange],
+}
+
 /// The on-device AI and what the hub last saw of it.
 #[derive(Clone)]
 pub(super) struct LocalAiState {
-    ai: Arc<dyn LocalAi>,
+    pub(super) ai: Arc<dyn LocalAi>,
     healthy: Arc<AtomicBool>,
     /// One question at a time: the model shares the device with speech.
-    turns: Arc<Semaphore>,
+    pub(super) turns: Arc<Semaphore>,
     /// How long one answer may take (`TIME_BUDGET`; shorter in tests).
     budget: std::time::Duration,
     /// How long one story may take (`STORY_TIME_BUDGET`; shorter in tests).
     story_budget: std::time::Duration,
+    /// How long one homework draft may take (`homework::TIME_BUDGET`; shorter in tests).
+    pub(super) homework_budget: std::time::Duration,
 }
 
 impl Hub {
@@ -39,6 +50,7 @@ impl Hub {
             turns: Arc::new(Semaphore::new(1)),
             budget: TIME_BUDGET,
             story_budget: STORY_TIME_BUDGET,
+            homework_budget: homework::TIME_BUDGET,
         });
         self
     }
@@ -49,6 +61,7 @@ impl Hub {
         if let Some(local) = &mut self.local {
             local.budget = budget;
             local.story_budget = budget;
+            local.homework_budget = budget;
         }
         self
     }
@@ -67,10 +80,21 @@ impl Hub {
     /// The device may use the on-device AI now: it runs here, answers, and the device's
     /// license includes On-device AI.
     pub(super) fn local_ready(&self, device: &Device) -> bool {
-        self.local
-            .as_ref()
-            .is_some_and(|local| local.healthy.load(Ordering::SeqCst))
-            && self.license(device).allows(Feature::OnDeviceAi)
+        self.local_status(device) == LocalStatus::Ready
+    }
+
+    /// Whether the device's on-device AI can answer now, and if not, why.
+    pub(super) fn local_status(&self, device: &Device) -> LocalStatus {
+        let Some(local) = self.local.as_ref() else {
+            return LocalStatus::None;
+        };
+        if !self.license(device).allows(Feature::OnDeviceAi) {
+            LocalStatus::Unlicensed
+        } else if local.healthy.load(Ordering::SeqCst) {
+            LocalStatus::Ready
+        } else {
+            LocalStatus::Starting
+        }
     }
 
     /// The on-device AI's answer to an approved request for this task, or `None` when it
@@ -79,9 +103,13 @@ impl Hub {
     pub(super) async fn ask_local(
         &self,
         device: Uuid,
-        question: &str,
-        task: Task,
+        question: LocalQuestion<'_>,
     ) -> Option<String> {
+        let LocalQuestion {
+            text: question,
+            task,
+            history,
+        } = question;
         let local = self.local.clone()?;
         // The license is checked again at the moment of use: it may have ended meanwhile.
         if !local.healthy.load(Ordering::SeqCst)
@@ -100,7 +128,9 @@ impl Hub {
                 .reply(LocalPrompt {
                     system: task.system(),
                     question,
+                    history,
                     max_tokens: task.max_tokens(),
+                    format: None,
                 })
                 .await
                 .ok()

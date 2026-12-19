@@ -60,9 +60,19 @@ The budget fits the measured speed: on a Pi 5 (4 GB) the model reads about 46 to
 
 Asking for a different answer (`ReviseTurn`) goes back to the AI that wrote it: an on-device answer to the on-device AI, a cloud or provider answer to the provider. A parent's own answer is routed like a new question. For a child's question only an answer from a cloud a parent chose (`AskCloud`, `answered_by: CLOUD`) goes back to the cloud; any other answer, including one sent from the parent app (`PARENT_DEVICE`), is routed like a new child question.
 
+## Telling parents why
+
+`DeviceSettings.local_ai_status` says whether the on-device AI can answer now, and if not, why (`domain::ai_status::LocalStatus`): `NONE` (no on-device AI on this device), `UNLICENSED` (the license lacks On-device AI), `STARTING` (installed and licensed, the model not answering yet) or `READY`. `local_ai` is true only when it is `READY`.
+
+When a parent's request has no AI that may answer it, the hub refuses with `FAILED_PRECONDITION` and a message naming what each AI lacked and what to change (`domain::ai_status::NoAi`), for example:
+
+> No AI could answer this: its on-device AI needs a FamBuddy license with On-device AI, and no AI provider is set up. Install a license with On-device AI, or choose an AI provider.
+
+When the provider itself fails, the question is cancelled and nothing is retried, as before, and the parent's command now fails with what went wrong (`ProviderFailure`): the key refused (HTTP 401/403), the request refused (400/404, usually the model name), limited or out of credit (429), the provider's own problem (5xx), no answer in time, or the provider unreachable. Only the status is reported; the provider's response body is never shown. Other failures keep the general "AI provider unavailable" message.
+
 ## Instructions to the model
 
-Every question is sent alone (no history, no tools) with fixed kid-safe instructions: answer in two to four short, simple sentences a young child understands; be kind, honest and encouraging; no lists, links, code or emojis; never ask for or mention names, addresses, schools, phone numbers or other personal details; reply with exactly `[[ASK_A_PARENT]]` when unsure or when the question is about something unsafe or not meant for children (violence, weapons, drugs, alcohol, self-harm, sex, scary topics, medical, legal or emergency situations). The text is `SYSTEM_PROMPT` in `crates/fambuddy/src/domain/local_ai.rs`.
+Every question is sent with no tools, after the speaker's recent approved exchanges on this device (see Conversation history in `fambuddy-architecture.md`; exact calculations are sent alone), with fixed kid-safe instructions: answer in two to four short, simple sentences a young child understands; be kind, honest and encouraging; no lists, links, code or emojis; never ask for or mention names, addresses, schools, phone numbers or other personal details; reply with exactly `[[ASK_A_PARENT]]` when unsure or when the question is about something unsafe or not meant for children (violence, weapons, drugs, alcohol, self-harm, sex, scary topics, medical, legal or emergency situations). The text is `SYSTEM_PROMPT` in `crates/fambuddy/src/domain/local_ai.rs`.
 
 ## Stories
 
@@ -76,6 +86,20 @@ A request is a story request when, after an optional "please", "can you", "could
 - nothing more, or "about", "with", "where", "of" or "for" followed by what the story is about.
 
 For example "tell me a bedtime story about a dragon" or "can you make up a funny story with a robot". "Tell me a story now" or "tell me a joke" are ordinary questions.
+
+## Homework for parents
+
+A parent's app can ask the FamBuddy's on-device AI to write homework (`GenerateHomework`, answered in `ParentCommandResponse.homework`). The FamBuddy app tries this first when a parent uses AI in **Learning → Homework** or types `/homework` in a FamBuddy chat, and uses the cloud (Family AI on a parent device, then the family server) only when no FamBuddy can write it.
+
+- **Parents only, never spoken.** The draft goes straight back to the parent who asked. Nothing is stored, spoken or shown on the FamBuddy, and it reaches a child only after the parent reviews and saves it.
+- **Same gate as answers.** It needs a running model and a license that includes On-device AI (`Hub::local_ready`), and the parent must be paired with that device (otherwise `PERMISSION_DENIED`). Without a ready, licensed model the hub refuses with `FAILED_PRECONDITION` and the app falls back to the cloud.
+- **Never queued.** It shares the model's single turn with spoken answers but never waits for it: while the model is busy, homework is refused at once (`FAILED_PRECONDITION`) and the app uses the cloud. A spoken question asked while a draft is being written (up to 150 s) may run out of its own time and is then handled as when the model cannot answer.
+- **Limits.**
+  - At most `homework::MAX_TOKENS` (700) tokens within `homework::TIME_BUDGET` (150 s).
+  - 1 to 10 questions; a subject of at most 80 characters.
+- **Structured reply.** The reply is held to a JSON schema through llama-server's `response_format`. Blank questions are dropped and extra ones are cut. A reply that still isn't such JSON counts as no draft.
+- **Arithmetic is worked out, not trusted.** A small model gets sums wrong (for example 7 + 13 = 15). It is told to write arithmetic as plain calculations ("What is 7 + 13?"). The hub then works out every calculation or simple equation it can read with the same exact checker as spoken answers (`Expected`), and the answer becomes just that exact number: "1 + 9 = 10" becomes "10". A right answer that is already just a number or fraction ("3/4") is kept as written. Results without a short exact decimal (such as 1/3) and other answers are kept for the parent to review.
+- **Home network only.** It isn't offered over the away-from-home relay, so away from home the cloud is used.
 
 ## Checking arithmetic
 
@@ -110,7 +134,7 @@ The phrases and the calculator are `crates/fambuddy/src/domain/actions`; the rep
 
 ## Reading with the camera
 
-A child can hold a page up to the FamBuddy and ask it to read it or help with it. It is part of on-device AI: it needs a FamBuddy with a camera, a license with `fambuddy.on_device_ai`, and a parent who turned the FamBuddy's camera on (`ConfigureCamera`; `DeviceSettings.camera_enabled`, which already needs the Live camera license). Every answer still waits for a parent's approval before it is spoken.
+A child can hold a page up to the FamBuddy and ask it to read it or help with it. Only an enrolled voice can start it: the camera never turns on for speech whose voice nobody recognized (a TV, a visitor), which is asked as a plain question instead. It is part of on-device AI: it needs a FamBuddy with a camera, a license with `fambuddy.on_device_ai`, and a parent who turned the FamBuddy's camera on (`ConfigureCamera`; `DeviceSettings.camera_enabled`, which already needs the Live camera license). Every answer still waits for a parent's approval before it is spoken.
 
 **Phrases.** Matching is exact and in English, with the same optional politeness as basic actions ("please", "can you", ... and a trailing "please"):
 

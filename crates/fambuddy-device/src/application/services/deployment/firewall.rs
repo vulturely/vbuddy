@@ -63,7 +63,10 @@ pub fn rules(
         ));
     }
     lines.extend([
-        "    tcp dport 5443 drop".into(),
+        // Reject, not drop: a client on an address this rule does not admit then
+        // fails at once instead of stalling for a full TCP timeout. A silent drop
+        // is what turned an address-family mismatch into an undiagnosable hang.
+        "    tcp dport 5443 reject with icmpx type port-unreachable".into(),
         "  }".into(),
         "  chain output {".into(),
         "    type filter hook output priority -10; policy accept;".into(),

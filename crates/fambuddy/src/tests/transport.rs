@@ -355,6 +355,19 @@ async fn native_client_checks_tls_identity_and_device_authorization() {
         }),
     )
     .await;
+    // An empty speaker is a voice the device could not tell apart: still a question.
+    device(
+        &mut client,
+        &f,
+        wire::device_command_request::Command::Submit(wire::SubmitQuestion {
+            speaker: String::new(),
+            turn: uuid::Uuid::new_v4().to_string(),
+            session: uuid::Uuid::new_v4().to_string(),
+            text: "What is a rainbow?".into(),
+            reading: None,
+        }),
+    )
+    .await;
     assert!(device(
         &mut client,
         &f,
@@ -767,6 +780,82 @@ async fn screen_pins_are_set_by_parents_and_checked_by_devices_over_grpc() {
 }
 
 #[tokio::test]
+async fn a_device_mints_a_setup_code_over_grpc_and_nothing_else_may() {
+    use wire::parent_command_request::Command as Parent;
+    let f = fixture().await;
+    let running = serve(&f, None).await;
+    let mut client =
+        FamBuddyGatewayServiceClient::connect(format!("http://127.0.0.1:{}", running.port))
+            .await
+            .unwrap();
+    parent(
+        &mut client,
+        &f,
+        Parent::ConfigureScreenPin(wire::ConfigureScreenPin {
+            device: f.device.to_string(),
+            pin: "1234".into(),
+        }),
+    )
+    .await;
+    let body = |pin: &str, scope: wire::SetupScope| wire::MintSetupCodeRequest {
+        pin: pin.into(),
+        scope: scope as i32,
+    };
+    // Unlike PairPhone, this RPC is not the unauthenticated endpoint.
+    let anonymous = client
+        .mint_setup_code(Request::new(body("1234", wire::SetupScope::Lan)))
+        .await
+        .unwrap_err();
+    assert_eq!(anonymous.code(), tonic::Code::Unauthenticated);
+    for (token, pin, scope, expected) in [
+        // A parent credential is not a device credential, PIN or no PIN.
+        (
+            &f.parent,
+            "1234",
+            wire::SetupScope::Lan,
+            tonic::Code::PermissionDenied,
+        ),
+        // An unset scope is refused rather than defaulted to either side of the
+        // boundary.
+        (
+            &f.token,
+            "1234",
+            wire::SetupScope::Unspecified,
+            tonic::Code::InvalidArgument,
+        ),
+        (
+            &f.token,
+            "0000",
+            wire::SetupScope::Lan,
+            tonic::Code::PermissionDenied,
+        ),
+    ] {
+        let error = client
+            .mint_setup_code(authenticated(body(pin, scope), token))
+            .await
+            .unwrap_err();
+        assert_eq!(error.code(), expected, "{pin} {scope:?}");
+    }
+    let minted = client
+        .mint_setup_code(authenticated(body("1234", wire::SetupScope::Lan), &f.token))
+        .await
+        .unwrap()
+        .into_inner();
+    assert!(minted.code.starts_with("vfp_"));
+    assert!(minted.expires_at_ms > chrono::Utc::now().timestamp_millis());
+    // This server was built without TLS, so there is no certificate to name. A served
+    // one is carried instead, which `tests::certificate` covers.
+    assert!(minted.fingerprint.is_empty());
+    // What was minted at the screen pairs a parent exactly as a printed code does.
+    let paired = client
+        .pair_phone(Request::new(wire::PairPhoneRequest { code: minted.code }))
+        .await
+        .unwrap()
+        .into_inner();
+    assert!(!paired.token.is_empty());
+}
+
+#[tokio::test]
 async fn updates_are_switched_requested_and_reported_over_grpc() {
     use wire::{
         device_command_request::Command as Device, parent_command_request::Command as Parent,
@@ -1092,5 +1181,47 @@ fn a_reading_from_the_camera_is_its_own_device_command() {
             .unwrap()
             .code(),
         tonic::Code::InvalidArgument
+    );
+}
+
+#[tokio::test]
+async fn native_grpc_names_a_buddy_and_reports_its_role() {
+    use wire::parent_command_request::Command as Parent;
+    let f = fixture().await;
+    let running = serve(&f, None).await;
+    let mut client =
+        FamBuddyGatewayServiceClient::connect(format!("http://127.0.0.1:{}", running.port))
+            .await
+            .unwrap();
+    let rename = |name: &str| {
+        Parent::Rename(wire::RenameBuddy {
+            device: f.device.to_string(),
+            name: name.into(),
+        })
+    };
+    parent(&mut client, &f, rename("Atlas")).await;
+    let listed = parent(
+        &mut client,
+        &f,
+        Parent::List(wire::ListDevices {
+            family: f.family.to_string(),
+        }),
+    )
+    .await;
+    assert_eq!(listed.settings[0].name, "Atlas");
+    assert_eq!(listed.settings[0].role, wire::BuddyRole::Buddy as i32);
+    let error = client
+        .parent_command(authenticated(
+            wire::ParentCommandRequest {
+                command: Some(rename("")),
+            },
+            &f.parent,
+        ))
+        .await
+        .unwrap_err();
+    assert_eq!(error.code(), tonic::Code::InvalidArgument);
+    assert_eq!(
+        error.message(),
+        "Give the Buddy a name of 1 to 40 characters."
     );
 }

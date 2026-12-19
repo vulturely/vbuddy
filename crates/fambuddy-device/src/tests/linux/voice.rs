@@ -9,6 +9,9 @@ struct Hub {
     pieces: Option<Vec<Piece>>,
 }
 impl GatewayPort for Hub {
+    fn mint_setup_code(&self, _: wire::MintSetupCodeRequest) -> Reply<wire::MintSetupCodeResponse> {
+        Box::pin(async { Err("unused".into()) })
+    }
     fn command(&self, _: WireCommand) -> Reply<wire::GatewayOutput> {
         Box::pin(async { Ok(wire::GatewayOutput::default()) })
     }

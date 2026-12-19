@@ -153,5 +153,13 @@ pub fn audio_dropins<H: DeploymentHost>(
     }
     dropins
 }
+/// The sound cards listed for playback (`aplay -l`) or capture (`arecord -l`).
+pub fn listed_cards<H: DeploymentHost>(host: &H, direction: Direction) -> Vec<SoundCard> {
+    let program = match direction {
+        Direction::Playback => "aplay",
+        Direction::Capture => "arecord",
+    };
+    sound_cards(&output(host, CommandSpec::new(program).arg("-l")))
+}
 pub const AGENT_AUDIO: &str = "fambuddy-agent.service.d/audio.conf";
 pub const CAPTURE_AUDIO: &str = "fambuddy-capture.service.d/audio.conf";

@@ -653,24 +653,27 @@ async fn without_a_provider_the_device_answers_alone() {
         .find(|view| view.scope.turn == turn)
         .unwrap();
     assert_eq!(waiting.stage, Stage::NeedsParent);
-    // There is no cloud to ask.
-    assert!(matches!(
-        hub.parent(&parent_token, ParentCommand::AskCloud { device, turn })
-            .await,
-        Err(Error::Provider)
-    ));
+    // There is no cloud to ask, and the parent is told so.
+    let refused = hub
+        .parent(&parent_token, ParentCommand::AskCloud { device, turn })
+        .await
+        .err()
+        .map(|error| error.to_string());
+    let unlicensed = "No AI could answer this: its on-device AI needs a FamBuddy license with On-device AI, and no AI provider is set up. Install a license with On-device AI, or choose an AI provider.";
+    assert_eq!(refused.as_deref(), Some(unlicensed));
     // A parent's own question has no AI to answer it at all.
-    assert!(matches!(
-        hub.parent(
+    let refused = hub
+        .parent(
             &parent_token,
             ParentCommand::Ask {
                 device,
                 text: "Why?".into(),
             },
         )
-        .await,
-        Err(Error::Provider)
-    ));
+        .await
+        .err()
+        .map(|error| error.to_string());
+    assert_eq!(refused.as_deref(), Some(unlicensed));
     assert!(cloud.asked().is_empty());
 }
 
@@ -798,3 +801,96 @@ async fn on_device_arithmetic_is_checked_against_the_exact_result() {
 }
 
 mod reading;
+
+#[tokio::test]
+async fn parents_see_why_on_device_ai_can_or_cannot_answer() {
+    use crate::domain::ai_status::LocalStatus;
+    let f = fixture().await;
+    // A hub with no on-device AI installed.
+    let status = |output: Output| output.settings[0].local_ai_status;
+    let none = f
+        .hub
+        .parent(&f.parent, ParentCommand::List { family: f.family })
+        .await
+        .unwrap();
+    assert_eq!(status(none), LocalStatus::None);
+    let h = household(&f, Behaviour::Answer).await;
+    let ready = settings(&h, &f).await;
+    assert_eq!(
+        (ready.local_ai_status, ready.local_ai),
+        (LocalStatus::Ready, true)
+    );
+    // The model stops answering: licensed and installed, but not running.
+    *h.local.healthy.lock().unwrap() = false;
+    h.hub.check_local_ai().await;
+    let starting = settings(&h, &f).await;
+    assert_eq!(
+        (starting.local_ai_status, starting.local_ai),
+        (LocalStatus::Starting, false)
+    );
+    // Without a license that includes On-device AI.
+    parent(
+        &h,
+        &f,
+        ParentCommand::InstallLicense {
+            device: f.device,
+            token: String::new(),
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        settings(&h, &f).await.local_ai_status,
+        LocalStatus::Unlicensed
+    );
+}
+
+/// A provider that fails as a real one can.
+struct Failing(crate::domain::ai_status::ProviderFailure);
+#[async_trait]
+impl Provider for Failing {
+    fn destination(&self, config: &AiConfig) -> Result<String, Error> {
+        crate::providers::destination(config)
+    }
+    async fn answer(
+        &self,
+        _: AiConfig,
+        _: crate::application::provider::ApprovedQuestion<'_>,
+    ) -> Result<String, Error> {
+        Err(Error::ProviderFailed(self.0))
+    }
+}
+
+#[tokio::test]
+async fn a_provider_failure_tells_the_parent_why_and_cancels_the_question() {
+    use crate::domain::ai_status::ProviderFailure;
+    let f = fixture().await;
+    let hub = Hub::new(
+        Store::open(&f.dir.path().join("home.db"), &[7; 32]).unwrap(),
+        Arc::new(Failing(ProviderFailure::KeyRefused)),
+    )
+    .with_license_authority(testing::authority());
+    // No on-device AI here, so the parent's question goes to the provider.
+    let refused = hub
+        .parent(
+            &f.parent,
+            ParentCommand::Ask {
+                device: f.device,
+                text: "Why is the sky blue?".into(),
+            },
+        )
+        .await
+        .err()
+        .map(|error| error.to_string());
+    assert_eq!(
+        refused.as_deref(),
+        Some(ProviderFailure::KeyRefused.to_string().as_str())
+    );
+    // The question is cancelled, not left waiting, and nothing is retried.
+    let listed = hub
+        .parent(&f.parent, ParentCommand::List { family: f.family })
+        .await
+        .unwrap();
+    let stages: Vec<_> = listed.turns.iter().map(|view| view.stage).collect();
+    assert_eq!(stages, vec![Stage::Cancelled]);
+}

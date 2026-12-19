@@ -529,6 +529,21 @@ fn alsa_names_resolve_to_listed_cards_or_alsa_default() {
         assert_eq!(alsa_device(name, &cards), expected, "{name}");
     }
     assert_eq!(alsa_device("default", &[]), None);
+    for (name, expected) in [
+        ("plughw:0,0", Some("plughw:CARD=MAX98357A,DEV=0")),
+        ("hw:2", Some("hw:CARD=C920,DEV=0")),
+        ("plughw:CARD=3,DEV=1", Some("plughw:CARD=Multi,DEV=1")),
+        // A number that no longer lists that device has no stable name.
+        ("plughw:7,0", None),
+        ("plughw:3,0", None),
+        // Names by card, defaults and anything else are kept as they are.
+        ("plughw:CARD=C920,DEV=0", Some("plughw:CARD=C920,DEV=0")),
+        ("default", Some("default")),
+        ("plughw:2,x", Some("plughw:2,x")),
+        ("plughw:CARD=2,OTHER=1", Some("plughw:CARD=2,OTHER=1")),
+    ] {
+        assert_eq!(stable_alsa(name, &cards).as_deref(), expected, "{name}");
+    }
     assert_eq!(
         audio_sandbox("default", &[], Direction::Playback),
         "[Service]\n"

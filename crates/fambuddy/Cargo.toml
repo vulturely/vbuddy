@@ -2,7 +2,7 @@
 name = "fambuddy"
 version = "0.1.0"
 edition = "2021"
-license = "MIT"
+license.workspace = true
 description = "Local FamBuddy gateway with SQLCipher storage and parental approval gates"
 
 [lints]

@@ -1,0 +1,12 @@
+# Pinned, not floating, because this repository gates every file at 90% line
+# *and* region coverage, and region counts are an LLVM implementation detail
+# rather than a property of the code. Rust 1.100 changed how regions are
+# emitted and took every file in the workspace down 1.5-6% — including crates
+# the change under review never touched — which turns any stable release into
+# a red CI run that no author can fix.
+#
+# Bumping this is its own piece of work: bump here, read the resulting
+# coverage report, and raise whatever the new counting exposes.
+[toolchain]
+channel = "1.99.1"
+components = ["clippy", "rustfmt", "llvm-tools-preview"]

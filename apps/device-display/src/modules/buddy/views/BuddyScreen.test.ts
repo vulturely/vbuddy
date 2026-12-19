@@ -363,3 +363,57 @@ it("refuses to join when no join handler is given", async () => {
   await fireEvent.click(screen.getByRole("button", { name: "Join" }));
   expect(await screen.findByText(/Could not join Cafe/)).toBeTruthy();
 });
+
+describe("pairing a phone from the screen", () => {
+  it("opens the panel, shows the code and forgets it on close", async () => {
+    const onCode = vi.fn().mockResolvedValue({
+      ok: true,
+      url: "blob:qr",
+      expiresAt: 1_700_000_000_000,
+    });
+    const onCodeClosed = vi.fn();
+    render(BuddyScreen, {
+      model: viewModel({
+        ...emptySnapshot("idle"),
+        network: { ssid: "Home", internet: "full", pin_set: true },
+      }),
+      onCode,
+      onCodeClosed,
+    });
+    await fireEvent.click(screen.getByRole("button", { name: "Pair a phone" }));
+    const panel = screen.getByRole("dialog", { name: "Pair" });
+    expect(panel).toBeTruthy();
+    for (const digit of "4829")
+      await fireEvent.click(screen.getByRole("button", { name: digit }));
+    await fireEvent.click(
+      screen.getByRole("button", { name: "Show the code" }),
+    );
+    expect(
+      await screen.findByRole("img", { name: "Setup code to scan" }),
+    ).toBeTruthy();
+    expect(onCode).toHaveBeenCalledWith("lan", "4829");
+    await fireEvent.click(screen.getByRole("button", { name: "Done" }));
+    expect(screen.queryByRole("dialog", { name: "Pair" })).toBeNull();
+    // Closing is what tells the screen to let go of the image.
+    expect(onCodeClosed).toHaveBeenCalledTimes(1);
+  });
+
+  it("shows no code when no handler is given", async () => {
+    render(BuddyScreen, {
+      model: viewModel({
+        ...emptySnapshot("idle"),
+        network: { ssid: "Home", internet: "full", pin_set: true },
+      }),
+    });
+    await fireEvent.click(screen.getByRole("button", { name: "Pair a phone" }));
+    for (const digit of "4829")
+      await fireEvent.click(screen.getByRole("button", { name: digit }));
+    await fireEvent.click(
+      screen.getByRole("button", { name: "Show the code" }),
+    );
+    expect(await screen.findByText(/Could not show a code/)).toBeTruthy();
+    // Closing with no handler is still allowed, and still closes.
+    await fireEvent.click(screen.getByRole("button", { name: "Close" }));
+    expect(screen.queryByRole("dialog", { name: "Pair" })).toBeNull();
+  });
+});

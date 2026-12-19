@@ -116,43 +116,75 @@ fn silent_feedback_preserves_visual_wake_eligibility() {
     assert!(!b.speaking);
     assert!(b.known_speaker(&v.id));
 }
+#[test]
+fn an_unrecognized_voice_may_wake_and_ask_but_no_made_up_voice_may() {
+    use fambuddy_device::application::services::capture::UNRECOGNIZED;
+    let now = Instant::now();
+    let mut b = Bridge::new(false);
+    let mut value = output(false);
+    value.voices = vec![speaker()];
+    assert_eq!(b.receive(value, now).unwrap(), None);
+    assert!(b.known_speaker(UNRECOGNIZED));
+    assert!(b.wake(UNRECOGNIZED, now));
+    assert!(!b.known_speaker(&uuid::Uuid::new_v4().to_string()));
+}
 fn result() -> serde_json::Value {
     json!({"text":"hey buddy question","result":[{"word":"hey","conf":0.8},{"word":"buddy","conf":0.9},{"word":"question","conf":1.0}],"spk_frames":100,"spk":vec![1.0;128]})
 }
 #[test]
-fn recognition_accepts_only_validated_enrolled_vectors() {
+fn recognition_names_only_a_clearly_matching_voice_and_takes_others_as_unrecognized() {
+    use fambuddy_device::application::services::capture::UNRECOGNIZED;
     let voice = speaker();
     let bytes = serde_json::to_vec(&result()).unwrap();
     let recognized = recognize(&bytes, std::slice::from_ref(&voice), 0.8).unwrap();
     assert_eq!(recognized.speaker, voice.id);
     assert_eq!(recognized.text, "hey buddy question");
-    assert!(recognize(&bytes, &[], 0.8).is_none());
-    assert!(recognize(&bytes, &[voice.clone(), speaker()], 0.8).is_none());
+    // No enrolled voice, or two it cannot tell apart: the speech is still heard, as a
+    // child's, and never as either enrolled voice.
+    for speakers in [vec![], vec![voice.clone(), speaker()]] {
+        let heard = recognize(&bytes, &speakers, 0.8).unwrap();
+        assert_eq!(heard.speaker, UNRECOGNIZED);
+        assert_eq!(heard.text, "hey buddy question");
+    }
     assert!(recognize(&bytes, &[voice], f64::NAN).is_none());
 }
 #[test]
 fn malformed_recognition_and_low_confidence_never_authorize() {
+    use fambuddy_device::application::services::capture::UNRECOGNIZED;
     let voice = speaker();
-    for case in 0..9 {
+    let heard = |value: &serde_json::Value| {
+        recognize(
+            &serde_json::to_vec(value).unwrap(),
+            std::slice::from_ref(&voice),
+            0.8,
+        )
+    };
+    for case in 0..10 {
         let mut value = result();
         match case {
             0 => value["text"] = json!(""),
             1 => value["spk_frames"] = json!(99),
-            2 => value["spk"] = json!(vec![0.0; 128]),
-            3 => value["spk"] = json!(vec![1.0; 127]),
-            4 => value["result"][0]["conf"] = json!(0.69),
+            2 => value["spk"] = json!(vec![1.0; 127]),
+            3 => value["result"][0]["conf"] = json!(0.49),
+            4 => {
+                value["result"] = json!([{"word":"hey","conf":0.6},{"word":"buddy","conf":0.6},{"word":"question","conf":0.6}])
+            }
             5 => value["result"][0]["conf"] = json!(1.1),
             6 => value["result"][0]["word"] = json!("wrong"),
             7 => value["result"] = json!([]),
-            _ => value["result"][0]["conf"] = json!(true),
+            8 => value["result"][0]["conf"] = json!(true),
+            _ => value["result"][0]["conf"] = json!(f64::NAN),
         }
-        assert!(recognize(
-            &serde_json::to_vec(&value).unwrap(),
-            std::slice::from_ref(&voice),
-            0.8
-        )
-        .is_none());
+        assert!(heard(&value).is_none(), "case {case}");
     }
+    // One unsure word is fine while the sentence as a whole is sure.
+    let mut unsure = result();
+    unsure["result"][0]["conf"] = json!(0.69);
+    assert_eq!(heard(&unsure).unwrap().speaker, voice.id);
+    // A voice print that cannot be compared never names an enrolled voice.
+    let mut blank = result();
+    blank["spk"] = json!(vec![0.0; 128]);
+    assert_eq!(heard(&blank).unwrap().speaker, UNRECOGNIZED);
     assert!(recognize(&vec![0; 65537], &[voice], 0.8).is_none());
 }
 #[test]
@@ -310,4 +342,54 @@ fn removing_last_enrolled_voice_revokes_wake_without_mute_or_reconnect() {
     assert!(!bridge.known_speaker(&voice.id));
     assert!(!bridge.wake(&voice.id, now + Duration::from_millis(500)));
     assert!(bridge.capture_allowed(now + Duration::from_millis(500)));
+}
+
+#[test]
+fn diagnose_names_the_check_that_turns_speech_away_or_leaves_its_voice_unrecognized() {
+    use fambuddy_device::application::services::capture::diagnose;
+    let voice = speaker();
+    let bytes = |value: &serde_json::Value| serde_json::to_vec(value).unwrap();
+    let accepted = diagnose(&bytes(&result()), std::slice::from_ref(&voice), 0.8);
+    assert_eq!((accepted.rejected, accepted.unrecognized), (None, None));
+    assert_eq!(accepted.text, "hey buddy question");
+    assert_eq!(accepted.voices.len(), 1);
+    assert!(accepted.recognized.is_some());
+
+    let mut short = result();
+    short["spk_frames"] = json!(40);
+    let mut unsure = result();
+    unsure["result"][0]["conf"] = json!(0.45);
+    let mut silent = result();
+    silent["text"] = json!("");
+    for (value, reason) in [
+        (short, "too little speech"),
+        (unsure, "less than 50% confidence"),
+        (silent, "nothing was recognized"),
+    ] {
+        let diagnosis = diagnose(&bytes(&value), std::slice::from_ref(&voice), 0.8);
+        assert!(
+            diagnosis.rejected.is_some_and(|r| r.contains(reason)),
+            "{reason}: {:?}",
+            diagnosis.rejected
+        );
+        assert!(diagnosis.recognized.is_none());
+    }
+    for (speakers, reason) in [
+        (vec![], "no voice is enrolled"),
+        // The same voice enrolled twice can never be told apart.
+        (
+            vec![voice.clone(), speaker()],
+            "two enrolled voices about equally",
+        ),
+    ] {
+        let diagnosis = diagnose(&bytes(&result()), &speakers, 0.8);
+        assert_eq!(diagnosis.rejected, None);
+        assert!(
+            diagnosis.unrecognized.is_some_and(|r| r.contains(reason)),
+            "{reason}: {:?}",
+            diagnosis.unrecognized
+        );
+        assert_eq!(diagnosis.recognized.unwrap().speaker, "");
+    }
+    assert!(diagnose(b"not json", &[voice], 0.8).rejected.is_some());
 }

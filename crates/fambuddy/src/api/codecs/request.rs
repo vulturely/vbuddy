@@ -12,6 +12,15 @@ fn id(value: &str) -> Result<Uuid, Status> {
         .filter(|id| !id.is_nil())
         .ok_or_else(|| Status::invalid_argument("A nonzero UUID is required."))
 }
+/// Who asked aloud: an enrolled voice, or empty for a voice the device could not tell
+/// apart, kept as the nil UUID so the hub treats it as a child's.
+fn speaker(value: &str) -> Result<Uuid, Status> {
+    if value.is_empty() {
+        Ok(Uuid::nil())
+    } else {
+        id(value)
+    }
+}
 fn pcm(bytes: Option<Vec<u8>>) -> Result<Option<String>, Status> {
     bytes
         .map(|bytes| {
@@ -60,6 +69,31 @@ impl TryFrom<wire::ParentCommandRequest> for protocol::ParentCommand {
                 speaker: id(&value.speaker)?,
                 name: value.name,
                 role: crate::domain::asker::AskerRole::from_code(value.role),
+            },
+            Command::ConfigureScreen(value) => Self::ConfigureScreen {
+                device: id(&value.device)?,
+                volume: value
+                    .volume
+                    .map(|level| u8::try_from(level).ok().filter(|level| *level <= 100))
+                    .map(|level| {
+                        level.ok_or_else(|| Status::invalid_argument("Volume is 0 to 100."))
+                    })
+                    .transpose()?,
+                theme: crate::domain::screen::ScreenTheme::from_code(value.theme),
+                unmute: value.unmute,
+            },
+            Command::EnrollVoice(value) => Self::EnrollVoice {
+                device: id(&value.device)?,
+                name: value.name,
+                role: crate::domain::asker::AskerRole::from_code(value.role),
+            },
+            Command::Rename(value) => Self::Rename {
+                device: id(&value.device)?,
+                name: value.name,
+            },
+            Command::RemoveVoice(value) => Self::RemoveVoice {
+                device: id(&value.device)?,
+                speaker: id(&value.speaker)?,
             },
             Command::InstallLicense(value) => Self::InstallLicense {
                 device: id(&value.device)?,
@@ -132,7 +166,28 @@ impl TryFrom<wire::ParentCommandRequest> for protocol::ParentCommand {
                 text: value.text,
             },
             Command::Logout(_) => Self::Logout {},
+            Command::ListPhones(_) => Self::ListPhones {},
+            Command::RevokePhone(value) => Self::RevokePhone {
+                phone: id(&value.phone)?,
+            },
+            // Answered with a draft, not an output: `GatewayService::parent_command`.
+            Command::GenerateHomework(_) => {
+                return Err(Status::invalid_argument(
+                    "Homework is generated on its own.",
+                ))
+            }
         })
+    }
+}
+impl From<wire::GenerateHomework> for crate::domain::homework::Request {
+    fn from(value: wire::GenerateHomework) -> Self {
+        Self {
+            subject: value.subject,
+            topic: value.topic,
+            context: value.context,
+            grade: value.grade,
+            question_count: value.question_count,
+        }
     }
 }
 impl From<wire::ProviderConfig> for AiConfig {
@@ -170,7 +225,7 @@ impl TryFrom<wire::DeviceCommandRequest> for protocol::DeviceCommand {
                 text,
                 reading: Some(reading),
             }) => Self::Read {
-                speaker: id(&speaker)?,
+                speaker: self::speaker(&speaker)?,
                 turn: id(&turn)?,
                 session: id(&session)?,
                 text,
@@ -182,7 +237,7 @@ impl TryFrom<wire::DeviceCommandRequest> for protocol::DeviceCommand {
                 page: reading.text,
             },
             Command::Submit(value) => Self::Submit {
-                speaker: id(&value.speaker)?,
+                speaker: self::speaker(&value.speaker)?,
                 turn: id(&value.turn)?,
                 session: id(&value.session)?,
                 text: value.text,
@@ -204,6 +259,33 @@ impl TryFrom<wire::DeviceCommandRequest> for protocol::DeviceCommand {
                 available: value.available,
             },
             Command::ActionSpoken(value) => Self::ActionSpoken { text: value.text },
+            Command::ReportEnrollment(value) => Self::ReportEnrollment {
+                id: id(&value.id)?,
+                stage: crate::domain::enrollment::Stage::from_report(value.stage)
+                    .map_err(|_| Status::invalid_argument("Report recording or failed."))?,
+                message: value.message,
+            },
+            Command::SubmitEnrollment(value) => Self::SubmitEnrollment {
+                id: id(&value.id)?,
+                samples: value
+                    .samples
+                    .into_iter()
+                    .map(|sample| sample.values)
+                    .collect(),
+            },
+            Command::ReportScreen(value) => Self::ReportScreen {
+                request: if value.request.is_empty() {
+                    None
+                } else {
+                    Some(id(&value.request)?)
+                },
+                volume: u8::try_from(value.volume)
+                    .ok()
+                    .filter(|level| *level <= 100)
+                    .ok_or_else(|| Status::invalid_argument("Volume is 0 to 100."))?,
+                theme: crate::domain::screen::ScreenTheme::from_code(value.theme),
+                muted: value.muted,
+            },
         })
     }
 }

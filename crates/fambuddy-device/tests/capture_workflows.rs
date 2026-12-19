@@ -1,7 +1,7 @@
 use fambuddy_device::{
     application::{
         ports::runtime::{CaptureHost, MicrophoneInput, RecognizerInput},
-        services::{capture::runtime, enrollment},
+        services::{capture::runtime, enrollment, listen_test},
     },
     domain::configuration::Configuration,
     Result,
@@ -445,4 +445,240 @@ fn transient_capture_transport_failures_recover_after_fresh_authority_without_re
         }
         assert!(asr.resets.get() > 0);
     }
+}
+
+#[test]
+fn listen_test_reports_each_sentence_and_whether_the_wake_phrase_led_it() {
+    let mut host = Host::new();
+    host.steps = 10;
+    host.state = state(false);
+    let asr = host.recognizer(&[
+        Some("hey buddy what time is it"),
+        None,
+        Some("what time is it"),
+    ]);
+    let report = listen_test::listen(&mut host, Box::new(|| Ok(asr)), 0.8, 15).unwrap();
+    assert_eq!(report["wake_phrase"], "hey buddy");
+    assert_eq!(report["enrolled_voices"], 1);
+    let heard = report["heard"].as_array().unwrap();
+    assert_eq!(heard.len(), 2);
+    assert_eq!(heard[0]["text"], "hey buddy what time is it");
+    assert_eq!(heard[0]["wake_phrase_first"], true);
+    assert_eq!(heard[0]["rejected"], Value::Null);
+    assert_eq!(heard[0]["voices"][0]["similarity"], 1.0);
+    assert_eq!(heard[1]["wake_phrase_first"], false);
+    // Nothing was submitted or announced: the test only listens.
+    assert!(host.submitted().is_empty());
+    assert_eq!(host.active.get(), 0, "the microphone is closed afterwards");
+}
+
+#[test]
+fn listen_test_needs_a_free_microphone_a_hub_and_a_sane_length() {
+    let mut host = Host::new();
+    host.busy = true;
+    let busy = listen_test::listen(
+        &mut host,
+        Box::new(|| Ok(Host::new().recognizer(&[]))),
+        0.8,
+        5,
+    );
+    assert!(busy
+        .unwrap_err()
+        .to_string()
+        .contains("stop fambuddy-capture"));
+    // Never while muted: the room was told the microphone is off.
+    let mut host = Host::new();
+    host.state = state(true);
+    let muted = listen_test::listen(
+        &mut host,
+        Box::new(|| Ok(Host::new().recognizer(&[]))),
+        0.8,
+        5,
+    );
+    assert!(muted.unwrap_err().to_string().contains("muted"));
+    assert_eq!(host.active.get(), 0, "the microphone was never opened");
+    let mut host = Host::new();
+    host.state = json!({"authenticated":false});
+    assert!(listen_test::listen(
+        &mut host,
+        Box::new(|| Ok(Host::new().recognizer(&[]))),
+        0.8,
+        5
+    )
+    .is_err());
+    for seconds in [0, listen_test::MAX_SECONDS + 1] {
+        let mut host = Host::new();
+        assert!(listen_test::listen(
+            &mut host,
+            Box::new(|| Ok(Host::new().recognizer(&[]))),
+            0.8,
+            seconds
+        )
+        .is_err());
+        assert!(host.requests.borrow().is_empty());
+    }
+}
+
+#[test]
+fn listen_test_skips_silence_and_stops_on_any_device_failure_with_the_microphone_closed() {
+    let quiet = || Host::new().recognizer(&[]);
+    // Silence and empty results print nothing.
+    let mut host = Host::new();
+    host.idle = true;
+    host.steps = 3;
+    let report = listen_test::listen(&mut host, Box::new(|| Ok(quiet())), 0.8, 15).unwrap();
+    assert!(report["heard"].as_array().unwrap().is_empty());
+    let mut host = Host::new();
+    host.steps = 3;
+    let asr = host.recognizer(&[Some(""), Some("")]);
+    let report = listen_test::listen(&mut host, Box::new(|| Ok(asr)), 0.8, 15).unwrap();
+    assert!(report["heard"].as_array().unwrap().is_empty());
+    // No voices from the agent, or no recognizer: the microphone is never opened.
+    let mut host = Host::new();
+    host.fail_action = Some("voices".into());
+    assert!(listen_test::listen(&mut host, Box::new(|| Ok(quiet())), 0.8, 5).is_err());
+    assert_eq!(host.opens, 0);
+    let mut host = Host::new();
+    assert!(listen_test::listen(
+        &mut host,
+        Box::new(|| Err::<Recognizer, _>("Missing model".into())),
+        0.8,
+        5
+    )
+    .is_err());
+    assert_eq!(host.opens, 0);
+    // A lost audio lease, a disconnected microphone or a failing recognizer ends the
+    // test with an error, and the microphone is closed.
+    let mut host = Host::new();
+    host.fail_open = true;
+    assert!(listen_test::listen(&mut host, Box::new(|| Ok(quiet())), 0.8, 5).is_err());
+    let mut host = Host::new();
+    host.fail_read = true;
+    assert!(listen_test::listen(&mut host, Box::new(|| Ok(quiet())), 0.8, 5).is_err());
+    assert_eq!(host.active.get(), 0);
+    let mut host = Host::new();
+    let mut failing = quiet();
+    failing.fail = true;
+    assert!(listen_test::listen(&mut host, Box::new(|| Ok(failing)), 0.8, 5).is_err());
+    assert_eq!(host.active.get(), 0);
+}
+
+/// Muted, with a parent's request to enroll a voice offered by the agent.
+fn requested(id: &str) -> Value {
+    let mut state = state(true);
+    state["enroll"] = json!(id);
+    state
+}
+fn sent(host: &Host, action: &str) -> Vec<Value> {
+    host.requests
+        .borrow()
+        .iter()
+        .filter(|v| v["action"] == action)
+        .cloned()
+        .collect()
+}
+#[test]
+fn a_parent_enrollment_request_is_recorded_once_and_only_vectors_are_sent() {
+    let mut host = Host::new();
+    host.steps = 8;
+    host.state = requested("request");
+    let mut asr = host.recognizer(&[Some("one"), Some("two"), Some("three")]);
+    runtime::run(&Configuration::default(), &mut asr, &mut host).unwrap();
+    // Still offered on every look, but recorded once.
+    assert_eq!(
+        sent(&host, "enrolling"),
+        vec![json!({"action":"enrolling","request":"request"})]
+    );
+    let enrolled = sent(&host, "enrolled");
+    assert_eq!(enrolled.len(), 1);
+    assert_eq!(
+        enrolled[0].as_object().unwrap().keys().collect::<Vec<_>>(),
+        ["action", "request", "samples"]
+    );
+    assert_eq!(enrolled[0]["request"], "request");
+    let samples = enrolled[0]["samples"].as_array().unwrap();
+    assert_eq!(samples.len(), 3);
+    assert!(samples.iter().all(|s| s.as_array().unwrap().len() == 128));
+    assert!(sent(&host, "enroll_failed").is_empty());
+    assert!(host.submitted().is_empty());
+    assert_eq!((host.opens, host.active.get()), (1, 0));
+}
+#[test]
+fn a_parent_enrollment_request_needs_mute_and_quiet_and_is_never_retried() {
+    // Not while listening, saying something or without the hub.
+    for (field, value) in [
+        ("muted", json!(false)),
+        ("paused", json!(true)),
+        ("authenticated", json!(false)),
+    ] {
+        let mut host = Host::new();
+        host.steps = 3;
+        host.state = requested("request");
+        host.state[field] = value;
+        let mut asr = host.recognizer(&[]);
+        runtime::run(&Configuration::default(), &mut asr, &mut host).unwrap();
+        assert!(sent(&host, "enrolling").is_empty(), "{field}");
+    }
+    // The agent did not take the start: the microphone stays shut and it is not asked again.
+    let mut host = Host::new();
+    host.steps = 4;
+    host.state = requested("request");
+    host.fail_action = Some("enrolling".into());
+    let mut asr = host.recognizer(&[Some("one"), Some("two"), Some("three")]);
+    runtime::run(&Configuration::default(), &mut asr, &mut host).unwrap();
+    assert_eq!(sent(&host, "enrolling").len(), 1);
+    assert!(sent(&host, "enrolled").is_empty());
+    assert_eq!(host.opens, 0);
+}
+#[test]
+fn a_parent_enrollment_that_fails_says_why_in_a_fixed_word_or_stops_when_withdrawn() {
+    for (case, reason) in [
+        ("short", Some("speech")),
+        ("busy", Some("microphone")),
+        ("broken", Some("microphone")),
+        ("withdrawn", None),
+    ] {
+        let mut host = Host::new();
+        host.steps = 12;
+        host.state = requested("request");
+        match case {
+            "short" => host.advance = Duration::from_secs(61),
+            "busy" => host.busy = true,
+            "broken" => host.fail_read = true,
+            _ => {
+                host.advance = Duration::from_millis(300);
+                host.states = VecDeque::from([requested("request"), state(true)]);
+            }
+        }
+        let mut asr = host.recognizer(&[None, None, None]);
+        runtime::run(&Configuration::default(), &mut asr, &mut host).unwrap();
+        assert_eq!(sent(&host, "enrolling").len(), 1, "{case}");
+        assert!(sent(&host, "enrolled").is_empty(), "{case}");
+        let failed = sent(&host, "enroll_failed");
+        match reason {
+            Some(reason) => assert_eq!(
+                failed,
+                vec![json!({"action":"enroll_failed","request":"request","reason":reason})],
+                "{case}"
+            ),
+            None => assert!(failed.is_empty(), "{case}"),
+        }
+        assert_eq!(host.active.get(), 0, "{case}");
+    }
+}
+#[test]
+fn a_voice_too_weak_for_the_hub_is_a_plain_failure_and_never_sent() {
+    let mut host = Host::new();
+    host.steps = 8;
+    host.state = requested("request");
+    let mut asr = host.recognizer(&[]);
+    // Non-zero, so the recognizer's own check passes, but below the hub's energy rule.
+    let weak = json!({"text":"one","result":[{"word":"one","conf":0.9}],"spk_frames":100,"spk":vec![0.001;128]});
+    asr.results = VecDeque::from(vec![Some(serde_json::to_vec(&weak).unwrap()); 3]);
+    runtime::run(&Configuration::default(), &mut asr, &mut host).unwrap();
+    assert!(sent(&host, "enrolled").is_empty());
+    assert_eq!(
+        sent(&host, "enroll_failed"),
+        vec![json!({"action":"enroll_failed","request":"request","reason":"speech"})]
+    );
 }

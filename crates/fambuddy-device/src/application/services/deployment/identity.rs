@@ -53,6 +53,12 @@ pub fn initialize<R: DeploymentRepository, H: DeploymentHost>(
     if !turn_urls.is_empty() {
         environment.insert("FAMBUDDY_TURN_URLS".into(), turn_urls.join(","));
     }
+    // The hub refuses voice, screen and camera commands on a Sibling; a Buddy writes no
+    // role, as before roles existed.
+    let sibling = options.role == Some(Role::Sibling);
+    if sibling {
+        environment.insert(ROLE_VARIABLE.into(), Role::Sibling.name().into());
+    }
     repository.private_file(&PrivateFile {
         path: root.join("hub.env"),
         body: environment
@@ -107,6 +113,8 @@ pub fn initialize<R: DeploymentRepository, H: DeploymentHost>(
             .as_object_mut()
             .ok_or("Invalid agent configuration")?;
         crate::domain::hardware::apply_agent(object, settings);
+    }
+    if let Some(settings) = options.hardware.as_ref().filter(|_| !sibling) {
         // The capture service's devices, ready for when a parent enables listening;
         // nothing here starts capture.
         let mut capture_settings = serde_json::json!({"socket":"/run/fambuddy/capture.sock","indicator_file":"/run/fambuddy/state","capture_uid":capture.uid});

@@ -6,6 +6,7 @@ pub mod deployment;
 pub mod diagnostics;
 pub mod display;
 pub mod enrollment;
+pub mod listen_test;
 pub mod reading;
 pub mod startup;
 pub mod updates;

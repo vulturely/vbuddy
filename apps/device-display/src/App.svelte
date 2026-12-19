@@ -17,4 +17,6 @@
   onTheme={(theme) => service.setTheme(theme)}
   onScan={() => service.scanWifi()}
   onJoin={(ssid, password, pin) => service.joinWifi(ssid, password, pin)}
+  onCode={(kind, pin) => service.setupCode(kind, pin)}
+  onCodeClosed={() => service.clearSetupCode()}
 />

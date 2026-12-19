@@ -39,6 +39,8 @@ impl Hub {
     pub(super) fn settings(&self, device: &Device) -> Settings {
         Settings {
             local_ai: self.local_ready(device),
+            local_ai_status: self.local_status(device),
+            role: self.role,
             ..device.settings(self.license(device))
         }
     }

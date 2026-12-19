@@ -1,11 +1,15 @@
 //! Optional Linux graphical host: authenticated loopback HTTP and private Chromium.
 use super::display_ipc::{
-    read_preview, read_snapshot, send_control, wifi_join, wifi_scan, Request as DisplayRequest,
+    read_preview, read_snapshot, send_control, setup_code, wifi_join, wifi_scan,
+    Request as DisplayRequest,
 };
 use crate::{
     application::ports::display::AssetRepository,
     application::services::display::ViewerContent,
-    domain::display::{DisplayState, Snapshot},
+    domain::{
+        display::{DisplayState, Snapshot},
+        pairing::SetupDisplay,
+    },
     repositories::display::{BrowserProfile, FileAssets},
     Result,
 };
@@ -47,6 +51,31 @@ fn response(status: StatusCode, bytes: Vec<u8>, mime: &str) -> Response<Body> {
 fn denied(status: StatusCode) -> Response<Body> {
     response(status, vec![], "text/plain")
 }
+/// Which of the screen's POST surfaces a request arrived on, so one surface's request
+/// cannot be sent to another. A boolean cannot say three, and a second boolean would be
+/// the argument sprawl the coding rules forbid.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ScreenRoute {
+    Control,
+    Wifi,
+    Pairing,
+}
+/// The QR as the image itself, with its expiry in a header.
+///
+/// The bytes travel as an image because the screen's own policy allows `blob:` but not
+/// `data:`, so the page makes an object URL of this reply and shows it. That also keeps
+/// base64 and image encoding out of the screen's code, which is where the least code
+/// belongs.
+fn qr(shown: SetupDisplay) -> Response<Body> {
+    let expires = shown.expires_at.to_string();
+    let mut reply = response(StatusCode::OK, shown.image, "image/png");
+    if let Ok(value) = axum::http::HeaderValue::from_str(&expires) {
+        reply
+            .headers_mut()
+            .insert("X-Buddy-Setup-Expires-At", value);
+    }
+    reply
+}
 fn constant_token(left: &str, right: &str) -> bool {
     left.len() == right.len()
         && left
@@ -61,7 +90,11 @@ fn authorized(headers: &axum::http::HeaderMap, token: &str) -> bool {
 }
 /// The screen's controls and Wi-Fi. Besides the token, a request must come from this
 /// page's own origin as JSON, so no other page can send one.
-async fn screen_request(content: Content, request: Request<Body>, wifi: bool) -> Response<Body> {
+async fn screen_request(
+    content: Content,
+    request: Request<Body>,
+    route: ScreenRoute,
+) -> Response<Body> {
     let headers = request.headers();
     let expected_origin = format!("http://{}", content.host);
     let origin: Vec<_> = headers.get_all("Origin").iter().collect();
@@ -80,20 +113,20 @@ async fn screen_request(content: Content, request: Request<Body>, wifi: bool) ->
         return denied(StatusCode::PAYLOAD_TOO_LARGE);
     };
     let socket = content.socket.clone();
-    let reply = match (wifi, DisplayRequest::parse(&body)) {
-        (false, Ok(DisplayRequest::Control(control))) => {
+    let reply = match (route, DisplayRequest::parse(&body)) {
+        (ScreenRoute::Control, Ok(DisplayRequest::Control(control))) => {
             return match tokio::task::spawn_blocking(move || send_control(&socket, control)).await {
                 Ok(Ok(())) => denied(StatusCode::NO_CONTENT),
                 _ => denied(StatusCode::CONFLICT),
             };
         }
-        (true, Ok(DisplayRequest::WifiScan)) => {
+        (ScreenRoute::Wifi, Ok(DisplayRequest::WifiScan)) => {
             tokio::task::spawn_blocking(move || {
                 wifi_scan(&socket).map(|networks| serde_json::json!({ "networks": networks }))
             })
             .await
         }
-        (true, Ok(DisplayRequest::WifiJoin(join))) => {
+        (ScreenRoute::Wifi, Ok(DisplayRequest::WifiJoin(join))) => {
             tokio::task::spawn_blocking(move || {
                 wifi_join(&socket, join).map(|joined| match joined {
                     Ok(()) => serde_json::json!({ "ok": true }),
@@ -101,6 +134,21 @@ async fn screen_request(content: Content, request: Request<Body>, wifi: bool) ->
                 })
             })
             .await
+        }
+        (ScreenRoute::Pairing, Ok(DisplayRequest::SetupCode(setup))) => {
+            return match tokio::task::spawn_blocking(move || setup_code(&socket, setup)).await {
+                Ok(Ok(Ok(shown))) => qr(shown),
+                // The reason is what the screen tells the parent to do about it; the
+                // status only says the code was not given.
+                Ok(Ok(Err(reason))) => response(
+                    StatusCode::CONFLICT,
+                    serde_json::json!({ "reason": reason })
+                        .to_string()
+                        .into_bytes(),
+                    "application/json",
+                ),
+                _ => denied(StatusCode::CONFLICT),
+            };
         }
         _ => return denied(StatusCode::BAD_REQUEST),
     };
@@ -150,8 +198,9 @@ async fn get(State(content): State<Content>, request: Request<Body>) -> Response
     }
     if post {
         return match path.as_str() {
-            "/api/control" => screen_request(content, request, false).await,
-            "/api/wifi" => screen_request(content, request, true).await,
+            "/api/control" => screen_request(content, request, ScreenRoute::Control).await,
+            "/api/wifi" => screen_request(content, request, ScreenRoute::Wifi).await,
+            "/api/pairing" => screen_request(content, request, ScreenRoute::Pairing).await,
             _ => denied(StatusCode::METHOD_NOT_ALLOWED),
         };
     }

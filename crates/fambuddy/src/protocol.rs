@@ -72,6 +72,34 @@ pub enum ParentCommand {
         name: String,
         role: AskerRole,
     },
+    /// Changes the device's screen and sound like a tap on its screen: the volume, the
+    /// theme, or clearing a mute made at the screen.
+    ConfigureScreen {
+        device: Uuid,
+        #[serde(default)]
+        volume: Option<u8>,
+        #[serde(default)]
+        theme: crate::domain::screen::ScreenTheme,
+        #[serde(default)]
+        unmute: bool,
+    },
+    /// Forgets a voice enrolled on the device and mutes listening, so the device reloads
+    /// its voices before it listens again.
+    RemoveVoice {
+        device: Uuid,
+        speaker: Uuid,
+    },
+    /// Enrolls a new voice on the device now, with this label; listening is muted.
+    EnrollVoice {
+        device: Uuid,
+        name: String,
+        role: AskerRole,
+    },
+    /// The parent's name for the Buddy, unique in the family whatever the case.
+    Rename {
+        device: Uuid,
+        name: String,
+    },
     /// How the device answers a parent's questions; unspecified returns to the default.
     ConfigureAiMode {
         device: Uuid,
@@ -122,6 +150,14 @@ pub enum ParentCommand {
         session: Uuid,
     },
     Logout {},
+    /// The family's live phone sessions, for a parent choosing one to revoke.
+    ListPhones {},
+    /// Ends one phone's session, the lost-phone remedy that leaves the rest of the
+    /// family signed in. A parent may end their own session this way too; it is the
+    /// same as a logout.
+    RevokePhone {
+        phone: Uuid,
+    },
 }
 #[derive(Serialize, Deserialize)]
 #[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
@@ -168,6 +204,24 @@ pub enum DeviceCommand {
         available: String,
         state: UpdateState,
     },
+    /// The device is recording a parent's enrollment request, or could not.
+    ReportEnrollment {
+        id: Uuid,
+        stage: crate::domain::enrollment::Stage,
+        message: String,
+    },
+    /// The speaker vectors recorded for a parent's enrollment request.
+    SubmitEnrollment {
+        id: Uuid,
+        samples: Vec<Vec<f64>>,
+    },
+    /// The device's screen now; `request` is the parent's change it just applied.
+    ReportScreen {
+        request: Option<Uuid>,
+        volume: u8,
+        theme: crate::domain::screen::ScreenTheme,
+        muted: bool,
+    },
     /// What the device said for a basic action it did without AI; shown to parents as
     /// a caption, never stored.
     ActionSpoken {
@@ -196,6 +250,21 @@ pub struct Settings {
     /// On-device AI can answer now: allowed by the hardware, licensed and running.
     #[serde(default)]
     pub local_ai: bool,
+    /// The screen and sound as the device last reported them, and a parent's change.
+    #[serde(default)]
+    pub screen: crate::domain::screen::Screen,
+    /// A Buddy or a headless Sibling, as the hub was installed.
+    #[serde(default)]
+    pub role: crate::domain::buddy::Role,
+    /// The parent's name for the Buddy; empty until one is given.
+    #[serde(default)]
+    pub name: String,
+    /// Why on-device AI can or cannot answer now; `local_ai` is true only when ready.
+    #[serde(default)]
+    pub local_ai_status: crate::domain::ai_status::LocalStatus,
+    /// A parent's latest request to enroll a voice, as of now.
+    #[serde(default)]
+    pub enrollment: Option<crate::domain::enrollment::Enrollment>,
 }
 /// Captions are on unless a parent turns them off.
 fn shown_by_default() -> bool {
@@ -213,6 +282,14 @@ pub struct View {
     pub origin: Origin,
     #[serde(default)]
     pub answered_by: AnswerSource,
+    /// The question an answer replies to; empty for a question still under review (its
+    /// `text` is the question), a fixed reply and an announcement.
+    #[serde(default)]
+    pub question: String,
+    /// The conversation's earlier exchanges, oldest first, only on a question waiting for
+    /// a parent device's AI, which answers it with them (`domain::conversation`).
+    #[serde(default)]
+    pub history: Vec<crate::domain::conversation::Exchange>,
 }
 #[derive(Serialize, Deserialize, Default)]
 pub struct Output {
@@ -229,6 +306,25 @@ pub struct Output {
     /// Parents only: every enrolled voice on their devices and who it belongs to.
     #[serde(default)]
     pub voice_labels: Vec<VoiceLabel>,
+    /// Parents only, for `ParentCommand::ListPhones`: the family's live phone sessions.
+    #[serde(default)]
+    pub phones: Vec<Phone>,
+}
+/// A live phone session of the family. An away-from-home endpoint grant is not a session
+/// and is never listed as one.
+#[derive(Clone, Serialize, Deserialize)]
+pub struct Phone {
+    pub id: Uuid,
+    /// Milliseconds; `None` for a session paired before the hub recorded the time.
+    pub paired: Option<i64>,
+    /// When the session was last renewed, which is when the app was last used, accurate
+    /// to a renewal interval. `None` for a session paired before the hub recorded it.
+    pub seen: Option<i64>,
+    /// When the session lapses if the app is not used again.
+    pub expires: i64,
+    /// Whether this is the session that asked, so a parent can tell their own phone from
+    /// the one they mean to revoke.
+    pub current: bool,
 }
 /// An enrolled voice and its label; an unlabelled voice has no name and no role.
 #[derive(Clone, Serialize, Deserialize)]
@@ -278,6 +374,10 @@ impl ParentCommand {
             | Self::Edit { device, .. }
             | Self::Revise { device, .. }
             | Self::LabelVoice { device, .. }
+            | Self::RemoveVoice { device, .. }
+            | Self::Rename { device, .. }
+            | Self::EnrollVoice { device, .. }
+            | Self::ConfigureScreen { device, .. }
             | Self::InstallLicense { device, .. }
             | Self::ConfigureAiMode { device, .. }
             | Self::AskCloud { device, .. }
@@ -290,8 +390,29 @@ impl ParentCommand {
             | Self::StartTalk { device }
             | Self::Talk { device, .. }
             | Self::StopTalk { device, .. } => Some(*device),
-            Self::List { .. } | Self::Logout {} => None,
+            Self::List { .. }
+            | Self::Logout {}
+            | Self::ListPhones {}
+            | Self::RevokePhone { .. } => None,
         }
+    }
+
+    /// Commands that need the Buddy's agent, microphone, speaker, camera or screen, which
+    /// a headless Sibling does not have. Licenses, AI settings, names and revoking work
+    /// on every Buddy.
+    pub(crate) const fn needs_agent(&self) -> bool {
+        !matches!(
+            self,
+            Self::List { .. }
+                | Self::Logout {}
+                | Self::ListPhones {}
+                | Self::RevokePhone { .. }
+                | Self::InstallLicense { .. }
+                | Self::ConfigureAiMode { .. }
+                | Self::SaveProvider { .. }
+                | Self::Rename { .. }
+                | Self::Revoke { .. }
+        )
     }
 }
 

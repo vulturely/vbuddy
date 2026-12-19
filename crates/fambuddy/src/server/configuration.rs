@@ -11,7 +11,15 @@ pub(super) fn hub() -> Result<Hub, Box<dyn std::error::Error>> {
     let key =
         configuration.database_key(Path::new(&std::env::var("FAMBUDDY_DATABASE_KEY_FILE")?))?;
     let repository = Store::open(Path::new(&std::env::var("FAMBUDDY_DATABASE")?), &key)?;
-    let hub = Hub::new(repository, Arc::new(HttpProvider));
+    // The installer writes `sibling` for a headless Buddy; an unknown role stops the hub.
+    let role =
+        crate::domain::buddy::Role::from_setting(std::env::var("FAMBUDDY_ROLE").ok().as_deref())
+            .map_err(|_| "FAMBUDDY_ROLE must be buddy or sibling")?;
+    let hub = Hub::new(repository, Arc::new(HttpProvider)).with_role(role);
+    // Setup codes carry an absolute expiry, so they must not be minted before
+    // systemd-timesyncd has corrected a clock the RTC may have left hours wrong.
+    #[cfg(feature = "remote-relay")]
+    let hub = hub.with_clock_sync(Arc::new(crate::storage::clock::SystemdClockSync::default()));
     // The installer sets this only where the hardware allows on-device AI and its
     // service is installed (docs/local-ai.md).
     Ok(match std::env::var("FAMBUDDY_LOCAL_AI") {

@@ -1,4 +1,6 @@
 use crate::adapters::linux::{audio::LivePlayer, gateway::snapshot, media::MediaSession};
+mod enroll;
+mod screen;
 use crate::{
     application::{
         ports::{
@@ -18,6 +20,7 @@ use crate::{
         configuration::Configuration,
         display::{ScreenControl, ScreenPreferences},
         network::{JoinFailure, NetworkStatus, WifiJoin, WifiNetwork},
+        pairing::{envelope, qr_png, SetupDisplay, SetupFailure, SetupKind, SetupRequest},
     },
 };
 use fambuddy::{
@@ -56,6 +59,14 @@ pub struct Agent {
     actions: Mutex<Actions>,
     /// Reading a page held up to the camera: at most one at a time.
     reading: Mutex<Reading>,
+    /// The screen as the hub last sent it, with a parent's change waiting for it.
+    screen_status: Mutex<Option<wire::ScreenStatus>>,
+    /// The parent's screen change this agent already applied.
+    screen_applied: Mutex<Option<String>>,
+    /// A parent's latest request to enroll a voice, as the hub last sent it.
+    enrollment: Mutex<Option<wire::VoiceEnrollment>>,
+    /// The enrollment steps already taken, each once per request.
+    enroll_answers: Mutex<enroll::Answers>,
 }
 
 /// How often the screen's Wi-Fi and internet status is refreshed.
@@ -66,6 +77,8 @@ const PREVIEW_FRESHNESS: Duration = Duration::from_secs(2);
 
 /// How often the updater's status is read and reported.
 const UPDATE_REFRESH: Duration = Duration::from_secs(5);
+/// How often a parent's screen change is looked for and the screen reported.
+const SCREEN_REFRESH: Duration = Duration::from_secs(2);
 
 /// How often finished timers are looked for.
 const TIMER_TICK: Duration = Duration::from_millis(250);
@@ -147,6 +160,10 @@ impl Agent {
             updates: Mutex::new(UpdateAgent::default()),
             actions: Mutex::new(Actions::default()),
             reading: Mutex::new(Reading::default()),
+            screen_status: Mutex::new(None),
+            screen_applied: Mutex::new(None),
+            enrollment: Mutex::new(None),
+            enroll_answers: Mutex::new(enroll::Answers::default()),
         })
     }
     /// Keeps the screen's Wi-Fi status current while the agent runs.
@@ -175,6 +192,76 @@ impl Agent {
                 std::thread::sleep(UPDATE_REFRESH);
             }
         });
+    }
+    /// Applies a parent's screen and sound change and reports the screen, while the
+    /// agent runs.
+    pub fn watch_screen(self: &Arc<Self>) {
+        let agent = Arc::downgrade(self);
+        std::thread::spawn(move || {
+            while let Some(agent) = agent.upgrade() {
+                let _ = agent.refresh_screen(Instant::now());
+                drop(agent);
+                std::thread::sleep(SCREEN_REFRESH);
+            }
+        });
+    }
+    fn screen_now(&self) -> crate::Result<screen::Now> {
+        let prefs = *self.screen.lock().map_err(|_| "Screen poisoned")?;
+        Ok(screen::Now {
+            volume: prefs
+                .volume
+                .unwrap_or_else(|| self.volume.get().unwrap_or(crate::domain::volume::FULL)),
+            theme: prefs.theme,
+            muted: prefs.muted,
+        })
+    }
+    /// One look: apply a waiting parent change like a tap, and report the screen when the
+    /// hub has something else.
+    pub fn refresh_screen(&self, now: Instant) -> crate::Result<()> {
+        if !self
+            .bridge
+            .lock()
+            .map_err(|_| "Bridge poisoned")?
+            .fresh(now)
+        {
+            return Ok(());
+        }
+        let status = self
+            .screen_status
+            .lock()
+            .map_err(|_| "Screen status poisoned")?
+            .clone();
+        let applied = self
+            .screen_applied
+            .lock()
+            .map_err(|_| "Screen status poisoned")?
+            .clone();
+        let step = screen::step(status.as_ref(), applied.as_deref(), self.screen_now()?);
+        for control in step.controls {
+            self.screen_control(control)?;
+        }
+        // Recorded as soon as it is applied: a report that fails must not let a later pass
+        // apply it again over a newer tap on the screen.
+        if let Some(request) = &step.request {
+            *self
+                .screen_applied
+                .lock()
+                .map_err(|_| "Screen status poisoned")? = Some(request.clone());
+        }
+        if !step.report {
+            return Ok(());
+        }
+        let now = self.screen_now()?;
+        self.handle.block_on(
+            self.gateway
+                .command(Command::ReportScreen(wire::ReportScreen {
+                    request: step.request.unwrap_or_default(),
+                    volume: now.volume.into(),
+                    theme: screen::theme_code(now.theme),
+                    muted: now.muted,
+                })),
+        )?;
+        Ok(())
     }
     /// Talking, speaking, a live talk or view, or an answer on its way.
     fn busy(&self) -> bool {
@@ -271,6 +358,41 @@ impl Agent {
         self.refresh_network();
         Ok(())
     }
+    /// A one-use setup code for a parent standing at the screen, as the QR they scan.
+    ///
+    /// The hub mints it behind the screen PIN, this encodes it into the QR, and then
+    /// drops it: nothing here keeps the code, so the only copy that outlives the call is
+    /// the one a parent is looking at.
+    pub fn setup_code(&self, request: SetupRequest) -> Result<SetupDisplay, SetupFailure> {
+        let scope = match request.kind() {
+            SetupKind::Lan => wire::SetupScope::Lan,
+            SetupKind::Relay => wire::SetupScope::Relay,
+        };
+        let minted = self
+            .handle
+            .block_on(self.gateway.mint_setup_code(wire::MintSetupCodeRequest {
+                pin: request.pin().to_owned(),
+                scope: scope as i32,
+            }))
+            .map_err(|error| crate::adapters::linux::gateway::setup_refusal(&error))?;
+        // Where the device cannot say where it is, the QR carries no address and the
+        // parent's app discovers or is told one: a wrong address is worse than none.
+        let hostname = self.network.hostname().ok();
+        let envelope = envelope(
+            request.kind(),
+            minted.code,
+            hostname.as_deref(),
+            url::Url::parse(&self.config.gateway)
+                .ok()
+                .and_then(|url| url.port_or_known_default()),
+            &minted.fingerprint,
+        );
+        Ok(SetupDisplay {
+            image: qr_png(&envelope.encode()?)?,
+            expires_at: minted.expires_at_ms,
+        })
+    }
+
     /// The screen's controls. Unmuting clears only a mute made at the screen.
     pub fn screen_control(&self, control: ScreenControl) -> crate::Result<()> {
         let mut screen = self.screen.lock().map_err(|_| "Screen poisoned")?;
@@ -461,6 +583,17 @@ impl Agent {
         seen: Instant,
     ) -> crate::Result<()> {
         let playback = output.playback.clone();
+        *self
+            .screen_status
+            .lock()
+            .map_err(|_| "Screen status poisoned")? = output
+            .settings
+            .first()
+            .and_then(|settings| settings.screen.clone());
+        *self.enrollment.lock().map_err(|_| "Enrollment poisoned")? = output
+            .settings
+            .first()
+            .and_then(|settings| settings.enrollment.clone());
         let mut worker = self.worker.lock().map_err(|_| "Worker poisoned")?;
         let mut bridge = self.bridge.lock().map_err(|_| "Bridge poisoned")?;
         let previous_talk = bridge.talk.clone();
@@ -891,12 +1024,19 @@ impl Agent {
             "talk" => &["action", "session", "pcm"],
             "video" => &["action", "session", "jpeg"],
             "reading" => &["action", "request", "text"],
+            "enrolling" => &["action", "request"],
+            "enrolled" => &["action", "request", "samples"],
+            "enroll_failed" => &["action", "request", "reason"],
             _ => return Err("Unknown capture action".into()),
         };
         if object.len() != fields.len() || fields.iter().any(|key| !object.contains_key(*key)) {
             return Err("Unexpected capture fields".into());
         }
+        if matches!(action, "enrolling" | "enrolled" | "enroll_failed") {
+            return self.enrollment_step(action, &value);
+        }
         if action == "settings" {
+            let enroll = self.enrollment_offer(Instant::now())?;
             let b = self.bridge.lock().map_err(|_| "Bridge poisoned")?;
             let now = Instant::now();
             let fresh = b.fresh(now);
@@ -915,7 +1055,7 @@ impl Agent {
                 None
             };
             return Ok(
-                json!({"authenticated":fresh,"muted":!fresh||b.muted(),"paused":b.speaking,"wake_word":b.settings.wake_word,"talk":if enabled{b.talk.clone()}else{None},"camera_enabled":enabled&&b.settings.camera_enabled,"camera_session":if enabled&&b.settings.camera_enabled{b.camera_session.clone()}else{None},"still":still,"voice_feedback":self.config.voice_feedback,"display_enabled":self.config.display_enabled}),
+                json!({"authenticated":fresh,"muted":!fresh||b.muted(),"paused":b.speaking,"wake_word":b.settings.wake_word,"talk":if enabled{b.talk.clone()}else{None},"camera_enabled":enabled&&b.settings.camera_enabled,"camera_session":if enabled&&b.settings.camera_enabled{b.camera_session.clone()}else{None},"still":still,"voice_feedback":self.config.voice_feedback,"display_enabled":self.config.display_enabled,"enroll":enroll}),
             );
         }
         if action == "wake" {
@@ -1011,8 +1151,11 @@ impl Agent {
                 drop(bridge);
                 return self.act(&text, intent);
             }
-            // A page held up to the camera is read first.
-            if let Some(task) = actions::reading::task(&text) {
+            // A page held up to the camera is read first, and only for an enrolled voice: the
+            // camera never turns on for a voice nobody recognized (a TV, a visitor).
+            if let Some(task) = actions::reading::task(&text)
+                .filter(|_| speaker != crate::application::services::capture::UNRECOGNIZED)
+            {
                 drop(bridge);
                 return Ok(self.read(&speaker, &text, task));
             }
@@ -1086,6 +1229,9 @@ impl crate::application::ports::display::DisplayPort for Agent {
     }
     fn wifi_join(&self, join: WifiJoin) -> Result<(), JoinFailure> {
         Agent::wifi_join(self, join)
+    }
+    fn setup_code(&self, request: SetupRequest) -> Result<SetupDisplay, SetupFailure> {
+        Agent::setup_code(self, request)
     }
 }
 

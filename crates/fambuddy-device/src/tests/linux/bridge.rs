@@ -7,8 +7,37 @@ struct Gateway {
     /// How the hub answers a screen PIN check.
     pin: Option<tonic::Code>,
     answer: Option<Arc<webrtc::peer_connection::RTCPeerConnection>>,
+    /// What the hub answers a mint with: a refusal code, or a code and fingerprint.
+    minted: Arc<Mutex<Vec<wire::MintSetupCodeRequest>>>,
+    mint_refusal: Option<tonic::Code>,
+    fingerprint: Option<String>,
 }
 impl GatewayPort for Gateway {
+    fn mint_setup_code(
+        &self,
+        request: wire::MintSetupCodeRequest,
+    ) -> Reply<wire::MintSetupCodeResponse> {
+        let relay = request.scope == wire::SetupScope::Relay as i32;
+        self.minted.lock().unwrap().push(request);
+        let refusal = self.mint_refusal;
+        let fingerprint = self.fingerprint.clone().unwrap_or_default();
+        Box::pin(async move {
+            if let Some(code) = refusal {
+                return Err(crate::adapters::linux::gateway::coded(tonic::Status::new(
+                    code, "refused",
+                )));
+            }
+            Ok(wire::MintSetupCodeResponse {
+                code: if relay {
+                    format!("vfb1.{}", "QWxpY2U".repeat(10))
+                } else {
+                    format!("vfp_{}", "a1b2c3d4".repeat(8))
+                },
+                expires_at_ms: 1_700_000_000_000,
+                fingerprint,
+            })
+        })
+    }
     fn command(&self, command: Command) -> Reply<wire::GatewayOutput> {
         let description = match &command {
             Command::TalkAnswer(value) => Some(value.sdp.clone()),
@@ -1018,6 +1047,8 @@ async fn screen_mutes_only_itself_and_keeps_its_volume_across_restarts() {
 struct Network {
     joined: Mutex<Vec<(String, Option<String>)>>,
     refuse: bool,
+    /// What the network manager says this device is called, if it answers at all.
+    hostname: Option<String>,
 }
 impl crate::application::ports::network::NetworkControl for Network {
     fn status(&self) -> crate::Result<crate::domain::network::NetworkStatus> {
@@ -1031,6 +1062,9 @@ impl crate::application::ports::network::NetworkControl for Network {
     }
     fn scan(&self) -> crate::Result<Vec<crate::domain::network::WifiNetwork>> {
         Ok(vec![])
+    }
+    fn hostname(&self) -> crate::Result<String> {
+        self.hostname.clone().ok_or_else(|| "no hostname".into())
     }
     fn join(&self, ssid: &str, password: Option<&str>) -> crate::Result<()> {
         if self.refuse {
@@ -1716,4 +1750,442 @@ async fn help_with_a_page_goes_to_the_hub_as_a_help_reading_and_a_refusal_fails_
         wire::ReadingTask::Help as i32
     );
     assert!(!agent.bridge.lock().unwrap().fresh(Instant::now()));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_parent_screen_change_is_applied_once_like_a_tap_and_the_screen_reported() {
+    use crate::{
+        application::ports::display::ScreenPreferencesRepository,
+        domain::display::{ScreenControl, Theme},
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let gateway = Gateway::default();
+    let commands = Arc::clone(&gateway.commands);
+    let speech = || Speech {
+        fail: false,
+        started: Arc::new(Mutex::new(vec![])),
+    };
+    let (agent, volume) = screened(dir.path(), gateway, speech());
+    let refresh = |agent: &Arc<Agent>| {
+        let agent = Arc::clone(agent);
+        tokio::task::spawn_blocking(move || agent.refresh_screen(Instant::now()))
+    };
+    let reports = || {
+        commands
+            .lock()
+            .unwrap()
+            .iter()
+            .filter_map(|command| match command {
+                Command::ReportScreen(report) => Some(report.clone()),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+    };
+    let with_screen = |screen: wire::ScreenStatus| {
+        let mut output = state();
+        output.settings[0].screen = Some(screen);
+        output
+    };
+    let change = wire::ScreenRequest {
+        id: "change".into(),
+        volume: Some(35),
+        theme: wire::ScreenTheme::Dark as i32,
+        unmute: true,
+    };
+    let waiting = wire::ScreenStatus {
+        reported: true,
+        volume: 40,
+        theme: wire::ScreenTheme::Light as i32,
+        muted: true,
+        request: Some(change),
+    };
+    // Nothing is applied or reported before the hub has been heard from.
+    refresh(&agent).await.unwrap().unwrap();
+    assert!(reports().is_empty());
+    agent.screen_control(ScreenControl::Mute).unwrap();
+    agent.receive(with_screen(waiting.clone())).unwrap();
+    refresh(&agent).await.unwrap().unwrap();
+    // Applied like taps on the screen: volume, theme and the screen's mute.
+    assert_eq!(*volume.levels.lock().unwrap(), vec![35]);
+    let saved =
+        crate::repositories::screen::FileScreenPreferences::new(dir.path().join("screen.json"))
+            .load()
+            .unwrap()
+            .unwrap();
+    assert_eq!(
+        (saved.volume, saved.theme, saved.muted),
+        (Some(35), Theme::Dark, false)
+    );
+    let sent = reports();
+    assert_eq!(sent.len(), 1);
+    assert_eq!(
+        (
+            sent[0].request.as_str(),
+            sent[0].volume,
+            sent[0].theme,
+            sent[0].muted
+        ),
+        ("change", 35, wire::ScreenTheme::Dark as i32, false)
+    );
+    // The hub has not cleared it yet, and a tap changed the volume since: the change is
+    // reported again but never applied over the tap.
+    agent.screen_control(ScreenControl::Volume(60)).unwrap();
+    refresh(&agent).await.unwrap().unwrap();
+    assert_eq!(*volume.levels.lock().unwrap(), vec![35, 60]);
+    let sent = reports();
+    assert_eq!(sent.len(), 2);
+    assert_eq!((sent[1].request.as_str(), sent[1].volume), ("change", 60));
+    // The hub has the screen as it is: nothing to report.
+    agent
+        .receive(with_screen(wire::ScreenStatus {
+            reported: true,
+            volume: 60,
+            theme: wire::ScreenTheme::Dark as i32,
+            muted: false,
+            request: None,
+        }))
+        .unwrap();
+    refresh(&agent).await.unwrap().unwrap();
+    assert_eq!(reports().len(), 2);
+    // A report the hub refuses is an error, but the change is still applied only once.
+    let dir = tempfile::tempdir().unwrap();
+    let (refusing, volume) = screened(
+        dir.path(),
+        Gateway {
+            fail: true,
+            ..Default::default()
+        },
+        speech(),
+    );
+    refusing.receive(with_screen(waiting.clone())).unwrap();
+    assert!(refresh(&refusing).await.unwrap().is_err());
+    assert!(refresh(&refusing).await.unwrap().is_err());
+    assert_eq!(*volume.levels.lock().unwrap(), vec![35]);
+    // The watcher applies and reports without being asked.
+    let dir = tempfile::tempdir().unwrap();
+    let gateway = Gateway::default();
+    let watched_commands = Arc::clone(&gateway.commands);
+    let (watched, volume) = screened(dir.path(), gateway, speech());
+    watched.receive(with_screen(waiting)).unwrap();
+    watched.watch_screen();
+    for _ in 0..200 {
+        if !volume.levels.lock().unwrap().is_empty() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(*volume.levels.lock().unwrap(), vec![35]);
+    for _ in 0..200 {
+        if watched_commands
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|command| matches!(command, Command::ReportScreen(_)))
+        {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(watched_commands.lock().unwrap().iter().any(
+        |command| matches!(command, Command::ReportScreen(report) if report.request == "change")
+    ));
+    drop(watched);
+}
+
+/// The hub's settings with a parent's request to enroll a voice.
+fn enrolling(id: &str, muted: bool, stage: wire::EnrollmentStage) -> wire::GatewayOutput {
+    let mut output = state();
+    output.settings[0].muted = muted;
+    output.settings[0].enrollment = Some(wire::VoiceEnrollment {
+        id: id.into(),
+        stage: stage as i32,
+        message: String::new(),
+        expires_at: (chrono::Utc::now() + chrono::Duration::seconds(120)).to_rfc3339(),
+        speaker: String::new(),
+    });
+    output
+}
+fn enrollment_reports(commands: &Mutex<Vec<Command>>) -> Vec<Command> {
+    commands
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|command| {
+            matches!(
+                command,
+                Command::ReportEnrollment(_) | Command::SubmitEnrollment(_)
+            )
+        })
+        .cloned()
+        .collect()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_parent_enrollment_request_is_offered_while_muted_and_its_vectors_sent_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let gateway = Gateway::default();
+    let commands = Arc::clone(&gateway.commands);
+    let agent = Agent::new(config(dir.path()), gateway);
+    let id = uuid::Uuid::new_v4().to_string();
+    let offered = |agent: &Arc<Agent>| {
+        let agent = Arc::clone(agent);
+        async move { call(agent, json!({"action":"settings"})).await.unwrap()["enroll"].clone() }
+    };
+    let good = vec![vec![0.1; 128]; 3];
+    // Never offered or taken while listening, before the hub is heard, or once it expired.
+    assert!(offered(&agent).await.is_null());
+    agent
+        .receive(enrolling(&id, false, wire::EnrollmentStage::Waiting))
+        .unwrap();
+    assert!(offered(&agent).await.is_null());
+    let started = call(
+        Arc::clone(&agent),
+        json!({"action":"enrolling","request":id}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(started["ok"], false);
+    let mut late = enrolling(&id, true, wire::EnrollmentStage::Waiting);
+    late.settings[0].enrollment.as_mut().unwrap().expires_at =
+        (chrono::Utc::now() - chrono::Duration::seconds(1)).to_rfc3339();
+    agent.receive(late).unwrap();
+    assert!(offered(&agent).await.is_null());
+    assert!(enrollment_reports(&commands).is_empty());
+
+    agent
+        .receive(enrolling(&id, true, wire::EnrollmentStage::Waiting))
+        .unwrap();
+    assert_eq!(offered(&agent).await, json!(id));
+    // Vectors before recording started, or for another request, are ignored.
+    for request in [
+        json!({"action":"enrolled","request":id,"samples":good}),
+        json!({"action":"enrolling","request":uuid::Uuid::new_v4().to_string()}),
+    ] {
+        assert_eq!(
+            call(Arc::clone(&agent), request).await.unwrap()["ok"],
+            false
+        );
+    }
+    assert!(enrollment_reports(&commands).is_empty());
+    for _ in 0..2 {
+        call(
+            Arc::clone(&agent),
+            json!({"action":"enrolling","request":id}),
+        )
+        .await
+        .unwrap();
+    }
+    let sent = enrollment_reports(&commands);
+    assert_eq!(sent.len(), 1, "recording is reported once");
+    assert!(matches!(&sent[0], Command::ReportEnrollment(report)
+        if report.id == id && report.stage == wire::EnrollmentStage::Recording as i32 && report.message.is_empty()));
+    // Still offered while recording, so the capture process knows the request stands.
+    agent
+        .receive(enrolling(&id, true, wire::EnrollmentStage::Recording))
+        .unwrap();
+    assert_eq!(offered(&agent).await, json!(id));
+    // Any other shape or field is refused outright.
+    for bad in [
+        json!({"action":"enrolled","request":id,"samples":vec![vec![0.1;128];2]}),
+        json!({"action":"enrolled","request":id,"samples":vec![vec![0.1;64];3]}),
+        json!({"action":"enrolled","request":id,"samples":"pcm"}),
+        json!({"action":"enrolled","request":id,"samples":good,"audio":"pcm"}),
+        json!({"action":"enrolled","samples":good}),
+        json!({"action":"enroll_failed","request":id,"reason":"Say your bank PIN"}),
+        json!({"action":"enroll_failed","request":id}),
+    ] {
+        assert!(call(Arc::clone(&agent), bad).await.is_err());
+    }
+    assert_eq!(enrollment_reports(&commands).len(), 1);
+    let submitted = call(
+        Arc::clone(&agent),
+        json!({"action":"enrolled","request":id,"samples":good}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(submitted["ok"], true);
+    let again = call(
+        Arc::clone(&agent),
+        json!({"action":"enrolled","request":id,"samples":good}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(again["ok"], false);
+    let sent = enrollment_reports(&commands);
+    assert_eq!(sent.len(), 2);
+    assert!(matches!(&sent[1], Command::SubmitEnrollment(submit)
+        if submit.id == id && submit.samples.len() == 3 && submit.samples.iter().all(|sample| sample.values.len() == 128)));
+    // Answered: no longer offered, even before the hub marks it done.
+    assert!(offered(&agent).await.is_null());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_failed_enrollment_is_reported_once_with_a_fixed_reason_and_never_after_unmute() {
+    let dir = tempfile::tempdir().unwrap();
+    let gateway = Gateway::default();
+    let commands = Arc::clone(&gateway.commands);
+    let agent = Agent::new(config(dir.path()), gateway);
+    let id = uuid::Uuid::new_v4().to_string();
+    agent
+        .receive(enrolling(&id, true, wire::EnrollmentStage::Waiting))
+        .unwrap();
+    call(
+        Arc::clone(&agent),
+        json!({"action":"enrolling","request":id}),
+    )
+    .await
+    .unwrap();
+    let failed = json!({"action":"enroll_failed","request":id,"reason":"speech"});
+    assert_eq!(
+        call(Arc::clone(&agent), failed.clone()).await.unwrap()["ok"],
+        true
+    );
+    assert_eq!(call(Arc::clone(&agent), failed).await.unwrap()["ok"], false);
+    let sent = enrollment_reports(&commands);
+    assert_eq!(sent.len(), 2);
+    assert!(matches!(&sent[1], Command::ReportEnrollment(report)
+        if report.id == id && report.stage == wire::EnrollmentStage::Failed as i32
+            && report.message == "Not enough clear speech was heard. Try again in a quiet room."));
+
+    // A parent lifted the mute while recording: the vectors are not sent.
+    let newer = uuid::Uuid::new_v4().to_string();
+    agent
+        .receive(enrolling(&newer, true, wire::EnrollmentStage::Waiting))
+        .unwrap();
+    call(
+        Arc::clone(&agent),
+        json!({"action":"enrolling","request":newer}),
+    )
+    .await
+    .unwrap();
+    agent
+        .receive(enrolling(&newer, false, wire::EnrollmentStage::Recording))
+        .unwrap();
+    let late = call(
+        Arc::clone(&agent),
+        json!({"action":"enrolled","request":newer,"samples":vec![vec![0.1;128];3]}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(late["ok"], false);
+    assert_eq!(enrollment_reports(&commands).len(), 3);
+
+    // A hub that cannot be reached is not asked again, and the agent fails closed.
+    let dir = tempfile::tempdir().unwrap();
+    let gateway = Gateway {
+        fail: true,
+        ..Default::default()
+    };
+    let commands = Arc::clone(&gateway.commands);
+    let agent = Agent::new(config(dir.path()), gateway);
+    agent
+        .receive(enrolling(&id, true, wire::EnrollmentStage::Waiting))
+        .unwrap();
+    let request = json!({"action":"enrolling","request":id});
+    assert!(call(Arc::clone(&agent), request.clone()).await.is_err());
+    assert!(!agent.bridge.lock().unwrap().fresh(Instant::now()));
+    agent
+        .receive(enrolling(&id, true, wire::EnrollmentStage::Waiting))
+        .unwrap();
+    assert_eq!(
+        call(Arc::clone(&agent), request).await.unwrap()["ok"],
+        false
+    );
+    assert_eq!(enrollment_reports(&commands).len(), 1);
+}
+
+/// The screen's side of setup: what the hub minted comes back as pixels, and a refusal
+/// comes back as the one thing the parent can act on.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_screen_setup_code_comes_back_as_a_qr_and_a_refusal_as_a_reason() {
+    use crate::domain::pairing::{SetupFailure, SetupKind, SetupRequest};
+    let dir = tempfile::tempdir().unwrap();
+    let make = |gateway: Gateway, hostname: Option<&str>| {
+        Agent::with_screen(
+            config(dir.path()),
+            gateway,
+            Arc::new(crate::repositories::screen::FileScreenPreferences::new(
+                dir.path().join("screen.json"),
+            )),
+            Arc::new(Volume::default()),
+            Arc::new(Network {
+                hostname: hostname.map(str::to_owned),
+                ..Network::default()
+            }),
+        )
+    };
+    let ask = |kind| SetupRequest::new("482913", kind).unwrap();
+    let asked = Arc::new(Mutex::new(Vec::new()));
+    let agent = make(
+        Gateway {
+            minted: Arc::clone(&asked),
+            fingerprint: Some("AB:CD".into()),
+            ..Gateway::default()
+        },
+        Some("fambuddy"),
+    );
+    for kind in [SetupKind::Lan, SetupKind::Relay] {
+        let asking = Arc::clone(&agent);
+        let shown = tokio::task::spawn_blocking(move || asking.setup_code(ask(kind)))
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(shown.image.starts_with(&[0x89, b'P', b'N', b'G']));
+        assert_eq!(shown.expires_at, 1_700_000_000_000);
+        // What the screen asked for is what the hub was asked for.
+        let last = asked.lock().unwrap().last().unwrap().clone();
+        assert_eq!(last.pin, "482913");
+        assert_eq!(
+            last.scope,
+            match kind {
+                SetupKind::Lan => wire::SetupScope::Lan,
+                SetupKind::Relay => wire::SetupScope::Relay,
+            } as i32
+        );
+    }
+    assert_eq!(asked.lock().unwrap().len(), 2);
+
+    // A device that cannot say what it is called still shows a code; the QR then carries
+    // no address, which the envelope's own tests cover.
+    let nameless = make(
+        Gateway {
+            fingerprint: Some("AB:CD".into()),
+            ..Gateway::default()
+        },
+        None,
+    );
+    let asking = Arc::clone(&nameless);
+    assert!(
+        tokio::task::spawn_blocking(move || asking.setup_code(ask(SetupKind::Lan)))
+            .await
+            .unwrap()
+            .is_ok()
+    );
+
+    // Every refusal the hub can send, as the screen will say it.
+    for (code, reason) in [
+        (tonic::Code::PermissionDenied, SetupFailure::Pin),
+        (tonic::Code::ResourceExhausted, SetupFailure::Locked),
+        (tonic::Code::Unavailable, SetupFailure::Clock),
+        (tonic::Code::FailedPrecondition, SetupFailure::Unavailable),
+        (tonic::Code::Unimplemented, SetupFailure::Unavailable),
+        (tonic::Code::Internal, SetupFailure::Failed),
+    ] {
+        let refused = make(
+            Gateway {
+                mint_refusal: Some(code),
+                ..Gateway::default()
+            },
+            Some("fambuddy"),
+        );
+        let asking = Arc::clone(&refused);
+        assert_eq!(
+            tokio::task::spawn_blocking(move || asking.setup_code(ask(SetupKind::Lan)))
+                .await
+                .unwrap()
+                .err(),
+            Some(reason),
+            "{code:?}"
+        );
+    }
 }

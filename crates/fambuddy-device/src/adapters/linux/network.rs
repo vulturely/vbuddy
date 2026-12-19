@@ -75,6 +75,14 @@ impl Nmcli {
     }
 }
 impl NetworkControl for Nmcli {
+    /// Asked of the network manager rather than read from a file, so this adapter keeps
+    /// to one external system, and so a hostname changed at runtime is the one returned.
+    fn hostname(&self) -> crate::Result<String> {
+        Ok(self
+            .run(&["-t", "general", "hostname"], None, READ_WAIT)?
+            .trim()
+            .to_owned())
+    }
     fn status(&self) -> crate::Result<NetworkStatus> {
         let internet =
             internet(&self.run(&["-t", "-f", "CONNECTIVITY", "general"], None, READ_WAIT)?);
